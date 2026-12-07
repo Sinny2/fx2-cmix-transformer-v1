@@ -105,6 +105,50 @@ Tried and rejected for v3: contexts for the int4 weights (previous weight,
 row or column position, per-tensor models: all <= 1 KB, the weights are
 i.i.d. to within noise).
 
+## Rounding the float32 side tensors (lossy for the model, not for enwik9)
+
+Besides the 5.87M int4 weights the model has 28,281 float32 parameters
+(the Kimi attention's convolution weights, `dt_bias`, `beta_projection`,
+norm gates, residual coefficients). Their low mantissa bits are incompressible
+and cost 3.5 KB per bit across the file, yet the model was trained in
+bfloat16 (7 mantissa bits) for 576 of its 592 epochs.
+`round3 <in> <out> <bits>` rounds them to the nearest value with `<bits>`
+mantissa bits (`rope.inv_freq` is left alone: the rope tables are recomputed
+from it). The submission embeds `models/6m-q4-fp32-m8.tfwc3`, 8 bits:
+
+| mantissa bits | file size | saved |
+|---|---|---|
+| 23 (exact) | 2,897,798 | |
+| 12 | 2,858,696 | 39,102 |
+| 10 | 2,851,554 | 46,244 |
+| **8** | **2,844,425** | **53,373** |
+| 6 | 2,837,368 | 60,430 |
+
+Effect on the transformer's loss, enwik6 proxy (552,326 tokens, exact weights
+1.272582 nats/token); "mirror" is the perturbation with the opposite sign,
+`w - (round(w) - w)`:
+
+| weights | loss | delta |
+|---|---|---|
+| 10 bits | 1.272671 | +8.9e-5 |
+| 8 bits | 1.272492 | -9.0e-5 |
+| 8 bits, mirror | 1.272699 | +11.7e-5 |
+| 6 bits | 1.272785 | +20.3e-5 |
+| 6 bits, mirror | 1.272664 | +8.2e-5 |
+
+Any perturbation, however small, moves the loss of this sample by about
++-1e-4 nats/token: the int8 activation quantizers flip here and there and the
+sample is short. That part is noise with either sign and averages out over
+enwik9 (1000x more tokens: about +-3e-6 nats/token, +-0.3 KB). The systematic
+part is the mean of a perturbation and its mirror: +1.4e-5 at 8 bits (not
+distinguishable from zero), +14e-5 at 6 bits, consistent with the quadratic
+growth one expects around a trained optimum. In enwik9 bytes (1 nat/token =
+105.7 MB): 8 bits costs about 1 KB and saves 53.4 KB; 6 bits costs about
+15 KB and saves 60.4 KB. Hence 8.
+
+The compressor and the decompressor read the same embedded file, so the
+archive stays exactly lossless whatever the weights are.
+
 ## Stream format (v2 and v3)
 
 `FX2TFWC2`/`FX2TFWC3` magic, `u32 n_tensors`, then a single range-coded

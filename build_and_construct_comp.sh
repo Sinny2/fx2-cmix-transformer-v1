@@ -125,8 +125,9 @@ fi
 # the transformer weights are already losslessly compressed (FX2TFWC3, made by
 # pysrc/weights_compress.py from the export of models/6m-q4-fp32.tch; see
 # cpp_infer/COMPRESSION.md) and are loaded directly in that format, so they
-# are appended as-is
-cp $ROOT/models/6m-q4-fp32.tfwc3 ./comp_tfweights
+# are appended as-is. The -m8 file has the float32 side tensors rounded to 8
+# mantissa bits (round3 in the same script), which is 53KB smaller.
+cp $ROOT/models/6m-q4-fp32-m8.tfwc3 ./comp_tfweights
 # creating a header with size of the above files
 ./cmix_orig -h $(wc -c ./comp_dict | awk '{print $1}') $(wc -c ./comp_order | awk '{print $1}') 0 $(wc -c ./comp_tfweights | awk '{print $1}')
 

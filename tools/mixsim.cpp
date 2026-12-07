@@ -64,6 +64,12 @@ struct Options {
   float final_w = 0.5f;
   int skip_mixers = 0;      // bitmask of first-layer mixers to drop
   int l1_ctx = 0;           // context of the second-layer mixer, see L1Context
+  std::vector<int> l1_extra;  // contexts of further second-layer mixers, all
+                            // averaged with the first one (l1x=1:2:8)
+  int l1b_join = 0;         // the second mixer only joins the average after
+                            // this many bits (it is trained from the start)
+  float l1b_gate_lr = 0;    // >0: instead of a fixed average, a two-weight
+                            // mixer of the two outputs, starting at (1, 0)
   bool l1_inherit = false;  // a second-layer weight set seen for the first
                             // time starts as a copy of a set trained on
                             // every bit instead of from zero
@@ -185,6 +191,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   m1.base.assign(m1.n_in, 0.0f);
   (*m1.Get(0))[kMixers + 1] = o.tf_init;
   Mixer m1b = m1, m1g = m1;
+  float gate[2] = {1, 0};
+  std::vector<Mixer> mx;
+  unsigned int kx[16];
   unsigned int c1 = 0;
   int bpos = 0;
   SSE sse;
@@ -230,7 +239,21 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       if (o.l1b_ctx >= 0 && !m1b.map.count(k1b)) *m1b.Get(k1b) = *m1g.Get(0);
     }
     float st1 = m1.Mix(k1, in1, nullptr);
-    if (o.l1b_ctx >= 0) st1 = 0.5f * (st1 + m1b.Mix(k1b, in1, nullptr));
+    if (!o.l1_extra.empty()) {
+      if (mx.empty()) mx.assign(o.l1_extra.size(), m1g);
+      float sum = st1;
+      for (size_t j = 0; j < mx.size(); ++j) {
+        kx[j] = L1Context(o.l1_extra[j], in[kTfIndex], c0, c1, bpos);
+        sum += mx[j].Mix(kx[j], in1, nullptr);
+      }
+      if ((int)b >= o.l1b_join) st1 = sum / (mx.size() + 1);
+    }
+    float stA = st1, stB = 0;
+    if (o.l1b_ctx >= 0) {
+      stB = m1b.Mix(k1b, in1, nullptr);
+      if (o.l1b_gate_lr > 0) st1 = gate[0] * stA + gate[1] * stB;
+      else if ((int)b >= o.l1b_join) st1 = 0.5f * (stA + stB);
+    }
     float p = Logistic(st1);
     if (!o.no_sse) p = o.sse_mix * sse.Predict(p) + (1 - o.sse_mix) * p;
     float fst = 0, fa = 0, fb = 0;
@@ -260,6 +283,12 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     m1.Perceive(k1, in1, nullptr, bit);
     if (o.l1_inherit) m1g.Perceive(0, in1, nullptr, bit);
     if (o.l1b_ctx >= 0) m1b.Perceive(k1b, in1, nullptr, bit);
+    for (size_t j = 0; j < mx.size(); ++j) mx[j].Perceive(kx[j], in1, nullptr, bit);
+    if (o.l1b_gate_lr > 0) {
+      float err = (Logistic(st1) - bit) * o.l1b_gate_lr;
+      gate[0] -= err * stA;
+      gate[1] -= err * stB;
+    }
     if (!o.no_sse) sse.Perceive(bit);
     if (o.final_mode == 1) {
       float err = (Logistic(fst) - bit) * o.final_lr;
@@ -323,6 +352,15 @@ int main(int argc, char** argv) {
       if (eq == std::string::npos) continue;
       std::string k = kv.substr(0, eq);
       double v = atof(kv.c_str() + eq + 1);
+      if (k == "l1x") {
+        const char* q = kv.c_str() + eq + 1;
+        while (*q) {
+          o.l1_extra.push_back(atoi(q));
+          while (*q && *q != ':') ++q;
+          if (*q) ++q;
+        }
+        continue;
+      }
       if (k == "lr0") o.lr0_scale = v;
       else if (k == "lr1") o.lr1_scale = v;
       else if (k == "tfinit") o.tf_init = v;
@@ -338,6 +376,8 @@ int main(int argc, char** argv) {
       else if (k == "l1") o.l1_ctx = v;
       else if (k == "l1b") o.l1b_ctx = v;
       else if (k == "inherit") o.l1_inherit = v != 0;
+      else if (k == "join") o.l1b_join = v;
+      else if (k == "gatelr") o.l1b_gate_lr = v;
       else if (k == "stmax") o.st_max = v;
       else {
         fprintf(stderr, "unknown option %s\n", k.c_str());

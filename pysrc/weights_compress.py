@@ -28,6 +28,7 @@ convert / verify from the command line (run from the repository root):
     python -m pysrc.weights_compress verify     cpp_infer/data/weights.bin cpp_infer/data/weights.c2
     python -m pysrc.weights_compress compress3   cpp_infer/data/weights.bin models/x.tfwc3
     python -m pysrc.weights_compress recompress3 models/x.tfwc2 models/x.tfwc3
+    python -m pysrc.weights_compress round3      models/x.tfwc3 models/y.tfwc3 8
 (decompress/verify detect the format from the magic; recompress3 converts a
 v2 file to v3 and is the only command that works without torch)
 
@@ -937,6 +938,32 @@ def recompress_v3(source: str, target: str) -> None:
     assert list(check_encodings) == list(encodings)  # same tensor order
 
 
+def round_f32_v3(source: str, target: str, mantissa_bits: int) -> None:
+    """FX2TFWC3 file -> FX2TFWC3 file whose float32 tensors (all but
+    rope.inv_freq, which the rope tables are recomputed from) are rounded to
+    the nearest value with `mantissa_bits` mantissa bits. LOSSY for the
+    model: see cpp_infer/COMPRESSION.md for what it costs and saves."""
+    assert 1 <= mantissa_bits <= 23
+    encodings: dict[str, int] = {}
+    tensors = read_tensor_file_v3(source, encodings)
+    drop = 23 - mantissa_bits
+    entries = []
+    for name, (code, array) in tensors.items():
+        if array.dtype == np.float32 and not name.startswith("rope.") and drop:
+            bits = array.view(np.uint32).astype(np.uint64)
+            # round to nearest; a carry out of the mantissa bumps the exponent,
+            # which is the correct rounding
+            bits = ((bits + (1 << (drop - 1))) >> drop) << drop
+            array = bits.astype(np.uint32).view(np.float32).reshape(array.shape)
+        entries.append((name, code, array))
+    write_tensor_file_v3(target, entries, encodings)
+    check_encodings: dict[str, int] = {}
+    decoded = read_tensor_file_v3(target, check_encodings)
+    assert check_encodings == encodings
+    for name, code, array in entries:
+        assert np.array_equal(decoded[name][1], array), name
+
+
 def _entries_from_reference(filename: str) -> list[tuple[str, int, np.ndarray]]:
     """reference-file tensors in file order (read_tensor_file keeps order:
     python dicts preserve insertion order)"""
@@ -979,6 +1006,15 @@ def main() -> None:
         " {compress|compress1|compress3|recompress3|decompress|verify}"
         " <input> <output|compressed>"
     )
+    if len(sys.argv) == 5 and sys.argv[1] == "round3":
+        # round3 <in.tfwc3> <out.tfwc3> <mantissa bits>
+        round_f32_v3(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        print(
+            f"{sys.argv[2]} ({os.path.getsize(sys.argv[2])} bytes) -> "
+            f"{sys.argv[3]} ({os.path.getsize(sys.argv[3])} bytes), float32 "
+            f"tensors rounded to {sys.argv[4]} mantissa bits"
+        )
+        return
     if len(sys.argv) != 4:
         sys.exit(usage)
     command, a, b = sys.argv[1:]
