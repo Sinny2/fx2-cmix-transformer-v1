@@ -49,11 +49,23 @@ ARCHFLAGS += -mrecip=none
 
 CPPFLAGS_PART-THAT-SHOULD-BE-FAST += $(ARCHFLAGS)
 
+# Size of the binary: it is part of the archive, so nothing that is not
+# executed should be in it.
+# - No unwind tables (.eh_frame): the code is built without exceptions, never
+#   catches any, and an exception thrown inside libstdc++ ends the process
+#   with or without them.
+# - A fixed-address executable instead of a PIE: no relative relocations for
+#   the dynamic loader to process, shorter address computations.
+SIZEFLAGS := -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pie
+CPPFLAGS_PART-THAT-SHOULD-BE-FAST += $(SIZEFLAGS)
+
 CPPFLAGS_PART-THAT-CAN-BE-SLOW    := $(CPPFLAGS_PART-THAT-SHOULD-BE-FAST)
 CPPFLAGS_PART-THAT-CAN-BE-SLOW    += -Os -fdata-sections -ffunction-sections
 CPPFLAGS_PART-THAT-SHOULD-BE-FAST += -O3 -fdata-sections -ffunction-sections
 
-LFLAGS := -m64 -Wl,--gc-sections -std=c++17
+# -no-pie: see SIZEFLAGS. The rest drops what only tools look at (build id,
+# .eh_frame_hdr) and the padding between segments (RELRO, separate code).
+LFLAGS := -m64 -Wl,--gc-sections -std=c++17 -no-pie -Wl,--build-id=none -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-eh-frame-hdr
 
 # Transformer inference objects (cpp_infer). Compiled with the exact flag set
 # of cpp_infer/Makefile: NO -ffp-model=fast (bit-exact IEEE arithmetic keeps
@@ -63,17 +75,25 @@ LFLAGS := -m64 -Wl,--gc-sections -std=c++17
 # identical to the hand-optimized, benchmarked cpp_infer objects).
 # The kernels require AVX2/FMA/F16C, which every ARCHFLAGS variant provides.
 CPPFLAGS_TRANSFORMER := -m64 -O3 -std=c++17 -Wall -Wextra -fno-math-errno -fdata-sections -ffunction-sections
-CPPFLAGS_TRANSFORMER += $(ARCHFLAGS)
+CPPFLAGS_TRANSFORMER += $(ARCHFLAGS) $(SIZEFLAGS) -fno-exceptions
+# Code that only runs while the weights are loaded: -Os. This does not change
+# any value it computes (no -ffast-math here, and clang contracts a*b+c per
+# source expression, independently of the optimisation level).
+CPPFLAGS_TRANSFORMER_LOAD := $(filter-out -O3,$(CPPFLAGS_TRANSFORMER)) -Os
 
 TRANSFORMER_OBJS := tf_weights_io.o tf_weights_io_compressed.o tf_qmat_dense.o tf_qmat_sparse.o tf_attn.o tf_kda.o tf_glue.o tf_arena_build.o tf_model_opt.o
 
 tf_weights_io.o: cpp_infer/src/weights_io.cpp cpp_infer/src/weights_io.h
-	$(CC) $(CPPFLAGS_TRANSFORMER) -c cpp_infer/src/weights_io.cpp -o $@
+	$(CC) $(CPPFLAGS_TRANSFORMER_LOAD) -c cpp_infer/src/weights_io.cpp -o $@
 
 # load-time only: -Os keeps the range decoder at ~5KB of code (see
 # cpp_infer/Makefile)
 tf_weights_io_compressed.o: cpp_infer/src/weights_io_compressed.cpp cpp_infer/src/weights_io.h
-	$(CC) $(filter-out -O3,$(CPPFLAGS_TRANSFORMER)) -Os -c cpp_infer/src/weights_io_compressed.cpp -o $@
+	$(CC) $(CPPFLAGS_TRANSFORMER_LOAD) -c cpp_infer/src/weights_io_compressed.cpp -o $@
+
+# load-time only as well: turns the weights into the inference arena
+tf_arena_build.o: cpp_infer/src/opt/arena_build.cpp $(wildcard cpp_infer/src/opt/*.h) cpp_infer/src/weights_io.h
+	$(CC) $(CPPFLAGS_TRANSFORMER_LOAD) -c $< -o $@
 
 tf_%.o: cpp_infer/src/opt/%.cpp $(wildcard cpp_infer/src/opt/*.h) cpp_infer/src/weights_io.h
 	$(CC) $(CPPFLAGS_TRANSFORMER) -c $< -o $@

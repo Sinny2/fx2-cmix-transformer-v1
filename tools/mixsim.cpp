@@ -140,8 +140,13 @@ double Cost(float p, int bit, int bits = 16) {
 // Candidate contexts for the second-layer mixer. conf is the transformer's
 // stretched bit probability, c0 the bits of the current byte seen so far
 // (with a leading 1), c1 the previous byte.
+// Tokens since the start of the article, maintained by Run.
+unsigned int g_article_tokens = 0;
+
 unsigned int L1Context(int mode, float tf_st, unsigned int c0, unsigned int c1,
     int bpos) {
+  int lg = 0;
+  while (lg < 15 && (2u << lg) <= g_article_tokens + 1) ++lg;
   int q = (int)(fabsf(tf_st) * 1.25f);  // 0..15 for |st| <= 12.2
   if (q > 15) q = 15;
   int q2 = (int)((tf_st + 12.5f) * 1.2f);  // signed, 0..30
@@ -158,6 +163,9 @@ unsigned int L1Context(int mode, float tf_st, unsigned int c0, unsigned int c1,
     case 7: return c0 * 16 + q;
     case 8: return c1;
     case 9: return c1 * 8 + bpos;
+    case 10: return lg;
+    case 11: return lg * 16 + q;
+    case 12: return lg * 8 + bpos;
   }
   return 0;
 }
@@ -165,6 +173,7 @@ unsigned int L1Context(int mode, float tf_st, unsigned int c0, unsigned int c1,
 struct Result {
   std::string name;
   double total = 0, tf_only = 0, mismatch = 0;
+  int articles = 0;
   double tenth[10] = {0}, tf_tenth[10] = {0};
 };
 
@@ -193,6 +202,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   Mixer m1b = m1, m1g = m1;
   float gate[2] = {1, 0};
   std::vector<Mixer> mx;
+  unsigned char window[15] = {0};
+  int articles = 0;
+  g_article_tokens = 0;
   unsigned int kx[16];
   unsigned int c1 = 0;
   int bpos = 0;
@@ -297,8 +309,17 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     c0 += c0 + bit;
     bpos = (bpos + 1) & 7;
-    if (c0 >= 256) c1 = c0 & 255, c0 = 1;
+    if (c0 >= 256) {
+      c1 = c0 & 255, c0 = 1;
+      // the encoded "  <page>\n    <title>" (Predictor's kArticleSeparator)
+      static const unsigned char kSep[15] = {32,32,76,223,152,78,10,32,32,32,32,76,223,155,78};
+      memmove(window, window + 1, 14);
+      window[14] = c1;
+      ++g_article_tokens;
+      if (memcmp(window, kSep, 15) == 0) g_article_tokens = 0, ++articles;
+    }
   }
+  r.articles = articles;
   return r;
 }
 
@@ -308,7 +329,7 @@ void Print(const Result& r) {
   printf("%-28s %10.0f bytes  2nd half %8.0f  (tf alone %10.0f)  sum|p-p_ref| %.2e\n   tenths:",
       r.name.c_str(), r.total / 8, half / 8, r.tf_only / 8, r.mismatch);
   for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tenth[i] / 8);
-  printf("\n   tf    :");
+  printf("  [%d articles]\n   tf    :", r.articles);
   for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tf_tenth[i] / 8);
   printf("\n");
   fflush(stdout);
