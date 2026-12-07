@@ -128,6 +128,10 @@ const unsigned char kArticleSeparator[15] = {
 // (131072 positions).
 const unsigned long long kMaxArticleTokens = 1ULL << 17;
 
+// Number of coded bits after which the context-selected final mixers take
+// part in the prediction (see Predictor::Predict).
+const unsigned long long kFinalMixersJoin = 300000;
+
 }  // namespace
 
 HalfFileWriter::HalfFileWriter(const std::string& path) : path_(path),
@@ -300,9 +304,10 @@ void Predictor::AddMixer(int layer, const unsigned long long& context,
         layers_[layer].Inputs(), layers_[layer].ExtraInputs(), context,
       learning_rate, mixer_0_.size());
   } else {
+    // The final mixers do not see each other's output: no extra inputs.
     mixer_1_.emplace_back(
         layers_[layer].Inputs(), layers_[layer].ExtraInputs(), context,
-      learning_rate, mixer_1_.size());
+      learning_rate, 0);
   }
 }
 
@@ -436,6 +441,11 @@ void Predictor::AddMixers() {
   layers_[1].SetNumModels(input_size);
 
   AddMixer(1,manager_.zero_context_, 0.0003);
+  // Two more final mixers over the same inputs, each with a small set of
+  // weight vectors selected by a context (the transformer's confidence, the
+  // previous byte); Predict() averages the three.
+  AddMixer(1, tf_confidence_context_, 0.0003);
+  AddMixer(1, manager_.recent_bytes_[0], 0.0003);
 
   layers_[0].SetExtraInputSize(mixer_0_.size());
 
@@ -546,7 +556,17 @@ float Predictor::Predict() {
   layers_[1].SetStretchedInput(mixer_0_.size(), layers_[0].Inputs()[fxcm_model_index]);
   layers_[1].SetStretchedInput(mixer_0_.size() + 1, layers_[0].Inputs()[byte_mixer_index]);
 
-  float p = Sigmoid::Logistic(mixer_1_[0].Mix());
+  float tf_confidence = fabsf(layers_[0].Inputs()[byte_mixer_index]) * 1.25f;
+  tf_confidence_context_ = tf_confidence < 15 ? (int)tf_confidence : 15;
+  float mixed = mixer_1_[0].Mix();
+  float mixed_sum = mixed;
+  for (unsigned int i = 1; i < mixer_1_.size(); ++i) {
+    mixed_sum += mixer_1_[i].Mix();
+  }
+  // The context-selected mixers start from zero weights in every context, so
+  // they are trained from the first bit but only used once they are warm.
+  if (final_steps_ >= kFinalMixersJoin) mixed = mixed_sum / mixer_1_.size();
+  float p = Sigmoid::Logistic(mixed);
   // The SSE stage works on 15-bit probabilities and needs time to learn its
   // contexts; averaging its output with its input keeps what it gains in the
   // middle of the range without paying for what it loses near 0 and 1.
@@ -727,6 +747,7 @@ void Predictor::Perceive(int bit) {
   for (auto& mixer: mixer_1_) {
     mixer.Perceive(bit);
   }
+  ++final_steps_;
 
   sse_.Perceive(bit);
 

@@ -65,10 +65,17 @@ struct Options {
   float final_w = 0.5f;
   int skip_mixers = 0;      // bitmask of first-layer mixers to drop
   int l1_ctx = 0;           // context of the second-layer mixer, see L1Context
+  std::vector<float> l1_extra_lr;  // learning rate multipliers (l1x=1:0@3)
   std::vector<int> l1_extra;  // contexts of further second-layer mixers, all
                             // averaged with the first one (l1x=1:2:8)
   int l1_more = 0;          // further second-layer inputs: 1 adds the ppmd's
                             // bit probability (first-layer input 459)
+  std::vector<int> l1_inputs;  // first-layer inputs passed to the second
+                            // layer directly as well (l1in=459:18)
+  std::vector<int> l0_extra;  // contexts (see L1Context) of further
+                            // first-layer mixers (l0x=1:3)
+  float l0_extra_lr = 0.002f;
+  int ctx_limit = 10000;    // weight sets per first-layer mixer (Mixer::GetContextData)
   bool grad = false;        // print the first-layer inputs whose direct
                             // weight in the final mix has the largest
                             // accumulated gradient
@@ -98,13 +105,18 @@ float Logistic(float p) { return 1 / (1 + exp(-p)); }
 struct Mixer {
   int n_in = 0, n_extra = 0;
   float lr = 0, p = 0, sched = 1;
+  size_t limit = 10000;
+  unsigned long long base_uses = 0;
   unsigned long long steps = 0;
   std::unordered_map<unsigned int, std::vector<float>> map;
   std::vector<float> base;
   std::vector<float>* Get(unsigned int context) {
     auto it = map.find(context);
     if (it != map.end()) return &it->second;
-    if (map.size() >= 10000) return &base;
+    if (map.size() >= limit) {
+      ++base_uses;
+      return &base;
+    }
     return &map.emplace(context, std::vector<float>(n_in + n_extra, 0.0f))
         .first->second;
   }
@@ -198,9 +210,20 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     m0[i].lr = kLearningRates[i] * o.lr0_scale;
     m0[i].base.assign(kInputs + i, 0.0f);
     m0[i].sched = o.sched;
+    m0[i].limit = o.ctx_limit;
   }
   Mixer m1;
-  m1.n_in = kMixers + 2 + o.l1_more;
+  std::vector<Mixer> m0x(o.l0_extra.size());
+  for (size_t j = 0; j < m0x.size(); ++j) {
+    m0x[j].n_in = kInputs;
+    m0x[j].n_extra = kMixers + j;
+    m0x[j].lr = o.l0_extra_lr * o.lr0_scale;
+    m0x[j].base.assign(kInputs + kMixers + j, 0.0f);
+    m0x[j].sched = o.sched;
+    m0x[j].limit = o.ctx_limit;
+  }
+  unsigned int k0x[16];
+  m1.n_in = kMixers + 2 + o.l1_more + o.l1_inputs.size() + m0x.size();
   m1.lr = o.lr1 * o.lr1_scale;
   m1.sched = o.sched;
   m1.base.assign(m1.n_in, 0.0f);
@@ -223,7 +246,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   for (int i = 0; i < 256; ++i) fw[2 * i] = 1 - o.final_w, fw[2 * i + 1] = o.final_w;
   unsigned int c0 = 1;
 
-  float extra[kMixers], in1[kMixers + 8];
+  float extra[kMixers + 16], in1[kMixers + 64];
   unsigned int ctx[kMixers];
   std::vector<float> in(kInputs);
   for (size_t b = 0; b < n_bits; ++b) {
@@ -251,6 +274,15 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     in1[kMixers] = clamp(in[kFxcmIndex]);
     in1[kMixers + 1] = clamp(in[kTfIndex]);
     if (o.l1_more >= 1) in1[kMixers + 2] = clamp(in[459]);
+    for (size_t j = 0; j < o.l1_inputs.size(); ++j) {
+      in1[kMixers + 2 + o.l1_more + j] = clamp(in[o.l1_inputs[j]]);
+    }
+    for (size_t j = 0; j < m0x.size(); ++j) {
+      k0x[j] = L1Context(o.l0_extra[j], in[kTfIndex], c0, c1, bpos);
+      float p = m0x[j].Mix(k0x[j], in.data(), extra);
+      extra[kMixers + j] =
+          in1[kMixers + 2 + o.l1_more + o.l1_inputs.size() + j] = clamp(p);
+    }
     unsigned int k1 = L1Context(o.l1_ctx, in[kTfIndex], c0, c1, bpos);
     unsigned int k1b = L1Context(o.l1b_ctx, in[kTfIndex], c0, c1, bpos);
     if (o.l1_inherit) {
@@ -260,7 +292,10 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     float st1 = m1.Mix(k1, in1, nullptr);
     if (!o.l1_extra.empty()) {
-      if (mx.empty()) mx.assign(o.l1_extra.size(), m1g);
+      if (mx.empty()) {
+        mx.assign(o.l1_extra.size(), m1g);
+        for (size_t j = 0; j < mx.size(); ++j) mx[j].lr *= o.l1_extra_lr[j];
+      }
       float sum = st1;
       for (size_t j = 0; j < mx.size(); ++j) {
         kx[j] = L1Context(o.l1_extra[j], in[kTfIndex], c0, c1, bpos);
@@ -308,6 +343,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       if (o.skip_mixers >> i & 1) continue;
       m0[i].Perceive(ctx[i], in.data(), extra, bit);
     }
+    for (size_t j = 0; j < m0x.size(); ++j) {
+      m0x[j].Perceive(k0x[j], in.data(), extra, bit);
+    }
     m1.Perceive(k1, in1, nullptr, bit);
     if (o.l1_inherit) m1g.Perceive(0, in1, nullptr, bit);
     if (o.l1b_ctx >= 0) m1b.Perceive(k1b, in1, nullptr, bit);
@@ -336,6 +374,11 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
   }
   r.articles = articles;
+  printf("first-layer weight sets (and uses of the shared fallback set, in %% of bits):\n ");
+  for (int i = 0; i < kMixers; ++i) {
+    printf(" %zu(%.0f%%)", m0[i].map.size(), 50.0 * m0[i].base_uses / n_bits);
+  }
+  printf("\n");
   if (o.grad) {
     std::vector<std::pair<double, int>> order;
     for (int k = 0; k < kInputs; ++k) {
@@ -402,11 +445,35 @@ int main(int argc, char** argv) {
       if (eq == std::string::npos) continue;
       std::string k = kv.substr(0, eq);
       double v = atof(kv.c_str() + eq + 1);
+      if (k == "l1in") {
+        const char* q = kv.c_str() + eq + 1;
+        while (*q) {
+          o.l1_inputs.push_back(atoi(q));
+          while (*q && *q != ':') ++q;
+          if (*q) ++q;
+        }
+        continue;
+      }
+      if (k == "l0x") {
+        const char* q = kv.c_str() + eq + 1;
+        while (*q) {
+          o.l0_extra.push_back(atoi(q));
+          while (*q && *q != ':') ++q;
+          if (*q) ++q;
+        }
+        continue;
+      }
+      if (k == "l0xlr") { o.l0_extra_lr = v; continue; }
       if (k == "l1x") {
         const char* q = kv.c_str() + eq + 1;
         while (*q) {
           o.l1_extra.push_back(atoi(q));
-          while (*q && *q != ':') ++q;
+          float mult = 1;
+          while (*q && *q != ':') {
+            if (*q == '@') mult = atof(q + 1);
+            ++q;
+          }
+          o.l1_extra_lr.push_back(mult);
           if (*q) ++q;
         }
         continue;
@@ -428,6 +495,7 @@ int main(int argc, char** argv) {
       else if (k == "inherit") o.l1_inherit = v != 0;
       else if (k == "join") o.l1b_join = v;
       else if (k == "grad") o.grad = v != 0;
+      else if (k == "limit") o.ctx_limit = v;
       else if (k == "l1more") o.l1_more = v;
       else if (k == "gatelr") o.l1b_gate_lr = v;
       else if (k == "stmax") o.st_max = v;

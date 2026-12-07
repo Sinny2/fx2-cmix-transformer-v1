@@ -155,7 +155,12 @@ class Predictor {
   SSE sse_;
   llvm::SmallVector<MixerInput,2> layers_;
   llvm::SmallVector<Mixer, 23> mixer_0_;
-  llvm::SmallVector<Mixer, 1> mixer_1_;
+  llvm::SmallVector<Mixer, 3> mixer_1_;
+  // Context of the second final mixer: how certain the transformer is about
+  // the next bit (16 levels). Set in Predict().
+  unsigned long long tf_confidence_context_ = 0;
+  // Bits coded so far, for the point at which the extra final mixers join.
+  unsigned long long final_steps_ = 0;
   std::vector<unsigned int> auxiliary_;
   ContextManager manager_;
   Sigmoid sigmoid_;

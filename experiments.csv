@@ -13,3 +13,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 5,KEEP,enwik_2m,3349212,1.01162,624.95,614.79,5709,[payload=252904 stub=3096308 tf=1.250846] exact logit of the transformer's bit probability beyond 1-1e-4 (was clamped)
 6,KEEP,enwik_2m,3349151,1.01122,639.73,599.86,5709,[payload=252804 stub=3096347 tf=1.250846] final probability = average of the SSE stage's input and output
 6,KEEP,enwik6,3222451,1.00883,336.37,336.29,5691,[payload=126104 stub=3096347 tf=1.272492] final probability = average of the SSE stage's input and output
+7,KEEP,enwik6,3222969,1.00818,324.42,319.34,5691,[payload=126022 stub=3096947 tf=1.272492] three final mixers averaged: +1 selected by transformer confidence; +1 by previous byte
+7,KEEP,enwik_2m,3349588,1.01056,574.58,550.16,5709,[payload=252641 stub=3096947 tf=1.250846] three final mixers averaged: +1 selected by transformer confidence; +1 by previous byte
