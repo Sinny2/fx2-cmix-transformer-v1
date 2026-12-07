@@ -139,6 +139,16 @@ cmix: fast slow $(TRANSFORMER_OBJS)
 cmixc: src/compressor.cpp src/preprocess/preprocessor.cpp src/preprocess/dictionary.cpp $(wildcard src/readalike_prepr/*.h) src/preprocess/preprocessor.h src/preprocess/dictionary.h
 	$(CC) -m64 -O2 -std=c++17 -w -DFX2_COMPRESSOR -DFX2_NO_MODEL src/compressor.cpp src/preprocess/preprocessor.cpp src/preprocess/dictionary.cpp -o cmixc
 
+# The packer of the decompressor binary and its unpacking stub (see
+# tools/cmpack). The stub is freestanding integer code without writable
+# data, optimised for size and linked into a flat image.
+CMPACK_STUB_FLAGS := -Oz -m64 -march=x86-64 -std=c++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pic -fno-pie -mno-sse -fomit-frame-pointer
+cmpack: tools/cmpack/cmpack.cpp tools/cmpack/stub.cpp tools/cmpack/stub.ld tools/cmpack/model.h
+	$(CC) -m64 -O2 -std=c++17 -Wall tools/cmpack/cmpack.cpp -o cmpack
+	$(CC) $(CMPACK_STUB_FLAGS) -c tools/cmpack/stub.cpp -o cmpack_stub.o
+	ld -T tools/cmpack/stub.ld --oformat binary cmpack_stub.o -o cmpack_stub.bin
+	rm -f cmpack_stub.o
+
 remap: src/readalike_prepr/article_remap.cpp
 	$(CC) src/readalike_prepr/article_remap.cpp -o remap
 

@@ -99,14 +99,27 @@ check_no_recip_estimate() {
 }
 check_no_recip_estimate ./cmix
 
-# Every byte of the packed binary is part of the archive. --ultra-brute tries
-# all of UPX's methods and filters; LZMA wins and is ~30KB smaller than the
-# default NRV at -9. Unpacking it at start-up takes a few milliseconds.
+# Every byte of the packed binary is part of the archive. It is packed with
+# tools/cmpack: a ~3KB stub that decodes the binary with a small
+# context-mixing model, writes it to a memfd and executes it. (Up to
+# iteration 10 this was `upx-ucl --ultra-brute`, whose LZMA output is ~21KB
+# bigger.) cmpack decodes its own output again before it writes it.
 # The section table, .comment and the section names are only read by tools
 # (the two checks above among them), not by the loader.
 llvm-objcopy-17 --strip-sections cmix
-upx-ucl --ultra-brute cmix
-upx-ucl -t cmix
+make cmpack
+./cmpack ./cmpack_stub.bin ./cmix ./cmix.packed
+mv ./cmix.packed ./cmix
+chmod +x ./cmix
+# the packed binary has to start and reject an unknown mode (exit status 1)
+set +e
+./cmix -? -? -?
+packed_status=$?
+set -e
+if [ "$packed_status" != "1" ]; then
+  echo "ERROR: the packed binary does not run (exit status $packed_status)" >&2
+  exit 1
+fi
 
 # this is a directory where the compressor binary will be placed 
 DIR=run

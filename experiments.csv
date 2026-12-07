@@ -21,3 +21,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 9,KEEP,enwik_2m,3334774,1.01032,512.42,591.87,5709,[payload=252581 stub=3082193 tf=1.250846] lean decompressor: compress-only code; developer options and asserts out of the binary; compressor front end is a separate program
 10,KEEP,enwik6,3194299,1.00782,280.97,317.34,5691,[payload=125978 stub=3068321 tf=1.272492] lstm removed: the embedded dictionary is coded with the ppmd's distribution in its place
 10,KEEP,enwik_2m,3320902,1.01032,532.23,585.24,5709,[payload=252581 stub=3068321 tf=1.250846] lstm removed: the embedded dictionary is coded with the ppmd's distribution in its place
+11,KEEP,enwik6,3171192,1.00782,268.80,297.38,5691,[payload=125978 stub=3045214 tf=1.272492] decompressor binary packed with tools/cmpack (context-mixing model + 3KB memfd stub) instead of upx
+11,KEEP,enwik_2m,3297795,1.01032,514.41,557.60,5709,[payload=252581 stub=3045214 tf=1.250846] decompressor binary packed with tools/cmpack (context-mixing model + 3KB memfd stub) instead of upx

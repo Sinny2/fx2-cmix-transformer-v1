@@ -4,5 +4,7 @@ run/
 pgo_data/
 /cmix
 /cmixc
+/cmpack
+/cmpack_stub.bin
 /progress.log
 pysrc/__pycache__/
