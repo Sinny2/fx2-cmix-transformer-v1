@@ -28,9 +28,9 @@
 //     averaged in the logistic domain;
 //   * two interpolating adaptive probability maps on the result, averaged
 //     with it;
-//   * before all of that, the 32-bit displacements of calls, jumps and the
-//     most common rip-relative operands are made absolute (cm_x86), which
-//     makes repeated targets look alike.
+//   * before all of that, the 32-bit displacements of calls, jumps and
+//     rip-relative operands, which the tracker locates, are made absolute
+//     (cm_x86): that makes repeated targets look alike.
 //
 // UPX's LZMA packs the binary to ~123KB, this to ~84.5KB plus a stub of
 // 3.9KB. Without the instruction tracker it was ~94.5KB plus 2.8KB.
@@ -55,6 +55,15 @@ typedef unsigned long long u64;
 #define CM_LR 1
 #define CM_APM_RATE 5
 
+// The state of the instruction tracker (cm_insn).
+typedef struct {
+  u8 x[8];       // within the current instruction, indexed by the enum below
+  // 1 + opcode + 256 * map + 1024 * X_VEX of the current instruction (0: not
+  // known yet) and of the two before it
+  u32 op, prev1, prev2;
+  u32 bytes;     // the last four bytes of the current instruction
+} CMX;
+
 typedef struct {
   // The small state first: the stub addresses it with short displacements.
   u32 c0;        // bits of the current byte, with a leading 1
@@ -67,13 +76,7 @@ typedef struct {
   const u8* buf; // the bytes so far (the caller appends to it)
   int sel[CM_NMIX];
   int mix_pr[CM_NMIX];
-  // The instruction tracker: the state within the current instruction
-  // (indexed by the enum below).
-  u8 x[8];
-  // 1 + opcode + 256 * map + 1024 * X_VEX of the current instruction (0: not
-  // known yet) and of the two before it
-  u32 x_op, x_prev1, x_prev2;
-  u32 x_bytes;   // the last four bytes of the current instruction
+  CMX t;         // the instruction tracker
   u32 hash[CM_NCTX];
   u32 idx[CM_NCTX];
   int st[CM_NIN];
@@ -131,7 +134,7 @@ enum {
   X_KIND, X_LEFT,
   X_IMM,    // bytes of immediate that follow the operands
   X_MAP,    // opcode map: 0 one byte, 1 0f, 2 0f 38, 3 0f 3a
-  X_MOD,    // the top two bits of ModRM
+  X_MODRM,  // the ModRM byte
   X_66, X_REXW,
   X_VEX,    // 1 after c5, 2 after c4
   X_COUNT
@@ -155,19 +158,19 @@ static const u8 cm_opcodes[128] = {
     0x88, 0x88, 0x88, 0x88, 0x11, 0x11, 0x11, 0x11, 0x22, 0x10, 0x00, 0x00,
     0x0f, 0xff, 0x00, 0x88, 0x00, 0x00, 0x00, 0x88};
 
-static void cm_insn_end(CM* m) {
-  m->x_prev2 = m->x_prev1;
-  m->x_prev1 = m->x_op;
-  m->x_op = 0;
-  m->x_bytes = 0;
+static void cm_insn_end(CMX* m) {
+  m->prev2 = m->prev1;
+  m->prev1 = m->op;
+  m->op = 0;
+  m->bytes = 0;
   for (int i = 0; i < X_COUNT; ++i) m->x[i] = 0;
 }
 
 // Advances the tracker over the byte c.
-__attribute__((noinline)) static void cm_insn(CM* m, u32 c) {
+__attribute__((noinline)) static void cm_insn(CMX* m, u32 c) {
   u8* x = m->x;
   u32 kind = x[X_KIND], imm32 = x[X_66] ? 2 : 4;
-  m->x_bytes = m->x_bytes << 8 | c;
+  m->bytes = m->bytes << 8 | c;
   if (kind >= 8) {  // displacement or immediate
     if (--x[X_LEFT]) return;
     if (kind == 9) {
@@ -175,13 +178,13 @@ __attribute__((noinline)) static void cm_insn(CM* m, u32 c) {
       return;
     }
   } else if (kind == 7) {  // SIB: no base register means a displacement
-    if (x[X_MOD] == 0 && (c & 7) == 5) x[X_LEFT] = 4;
+    if (x[X_MODRM] < 0x40 && (c & 7) == 5) x[X_LEFT] = 4;
   } else if (kind == 6) {  // ModRM
     u32 mod = c >> 6, rm = c & 7;
-    x[X_MOD] = mod;
+    x[X_MODRM] = c;
     // f6 and f7: test has an immediate, the rest of the group has none
-    if (m->x_op - 0xf7 < 2 && (c & 0x30) == 0) {
-      x[X_IMM] = m->x_op == 0xf7 ? 1 : imm32;
+    if (m->op - 0xf7 < 2 && (c & 0x30) == 0) {
+      x[X_IMM] = m->op == 0xf7 ? 1 : imm32;
     }
     x[X_LEFT] = mod == 1 ? 1 : mod == 2 || (mod == 0 && rm == 5) ? 4 : 0;
     if (mod != 3 && rm == 4) {
@@ -227,7 +230,7 @@ __attribute__((noinline)) static void cm_insn(CM* m, u32 c) {
     }
     u32 imm = t & 7;
     x[X_IMM] = imm < 2 ? imm : imm == 3 && x[X_REXW] ? 8 : imm32;
-    m->x_op = (map << 8 | c) + 1 + (x[X_VEX] << 10);
+    m->op = (map << 8 | c) + 1 + (x[X_VEX] << 10);
     if (t & 8) {
       x[X_KIND] = 6;
       return;
@@ -246,18 +249,18 @@ __attribute__((noinline)) static void cm_insn(CM* m, u32 c) {
 
 // Called after every completed byte (and once at the start).
 static void cm_byte(CM* m) {
-  if (m->pos > 0) cm_insn(m, (u8)m->h8);
-  u32 field = m->x[X_KIND] << 4 | (m->x[X_LEFT] & 15);
-  u32 state[4] = {0, field + 1, (field | m->x_op << 8) + 1,
-      (field | m->x_prev1 << 8) + 0x40000001};
+  if (m->pos > 0) cm_insn(&m->t, (u8)m->h8);
+  u32 field = m->t.x[X_KIND] << 4 | (m->t.x[X_LEFT] & 15);
+  u32 state[4] = {0, field + 1, (field | m->t.op << 8) + 1,
+      (field | m->t.prev1 << 8) + 0x40000001};
   for (int i = 0; i < CM_NMASK; ++i) {
     m->hash[i] = cm_hash(m->h8 & cm_masks[i], (i + 1) * 0x10001 +
         state[CM_MODES >> (2 * i) & 3] * 0x3D4D51CBu);
   }
-  m->hash[CM_NMASK] = cm_hash(field | (u64)m->x_op << 8 |
-      (u64)m->x_prev1 << 24 | (m->x[X_KIND] ? 0 : (u64)m->x_prev2 << 40),
+  m->hash[CM_NMASK] = cm_hash(field | (u64)m->t.op << 8 |
+      (u64)m->t.prev1 << 24 | (m->t.x[X_KIND] ? 0 : (u64)m->t.prev2 << 40),
       (CM_NMASK + 1) * 0x10001);
-  m->hash[CM_NMASK + 1] = cm_hash(field | (u64)(m->x_bytes & 0xffffff) << 8,
+  m->hash[CM_NMASK + 1] = cm_hash(field | (u64)(m->t.bytes & 0xffffff) << 8,
       (CM_NMASK + 2) * 0x10001);
   if (m->pos > CM_MMIN) {
     u32 h = cm_hash(m->h8 & 0xffffffffull, 77) >> 12;
@@ -328,10 +331,10 @@ static int cm_predict(CM* m) {
   m->sel[0] = m->c0;
   m->sel[1] = c1;
   m->sel[2] = (ml > 7 ? 7 : ml) * 8 + m->bpos + (mbit >= 0 ? 64 : 0) +
-      (m->x[X_KIND] >= 6 ? 128 : 0);
+      (m->t.x[X_KIND] >= 6 ? 128 : 0);
   m->sel[3] = c2;
-  m->sel[4] = m->x[X_KIND] * 8 + m->bpos + (m->x_op & 1) * 128;
-  m->sel[5] = m->x[X_KIND] << 4 | (m->x[X_LEFT] & 15);
+  m->sel[4] = m->t.x[X_KIND] * 8 + m->bpos + (m->t.op & 1) * 128;
+  m->sel[5] = m->t.x[X_KIND] << 4 | (m->t.x[X_LEFT] & 15);
   m->sel[6] = (c1 >> 4) * 16 + (c2 >> 4);
   int sum = 0, st_sum = 0;
   for (int i = 0; i < CM_NIN; ++i) st_sum += m->st[i];
@@ -402,44 +405,33 @@ static void cm_update(CM* m, int bit) {
   }
 }
 
-// Replaces the relative 32-bit displacement of call/jmp (e8/e9), jcc (0f 8x)
-// and of rip-relative operands after the most common opcodes by an absolute
-// position, or back. Only displacements whose top byte is 0x00 or 0xff are
-// converted, modulo 2^25 with sign extension, so the top byte stays 0x00 or
-// 0xff and the inverse takes the same decision; the four bytes after a
-// matching opcode are skipped either way, so no field overlaps another.
-// Opcodes that are no such instruction at all are converted as well: that
-// costs a little compression and nothing else.
+// Replaces the relative 32-bit displacement of call, jmp and jcc and of
+// rip-relative operands by an absolute position, or back. The instruction
+// tracker says where they are; it only counts the bytes of displacements
+// and immediates, so it takes the same path through the converted program
+// as through the original. Only displacements whose top byte is 0x00 or
+// 0xff are converted, modulo 2^25 with sign extension, so the top byte stays
+// 0x00 or 0xff and the inverse takes the same decision. Where the tracker is
+// wrong (data, or an instruction it does not know), bytes that are no such
+// displacement are converted as well: that costs a little compression and
+// nothing else.
 static void cm_x86(u8* d, u32 n, int forward) {
-  for (u32 i = 1; i + 6 <= n; ++i) {
-    u32 f;
-    if ((d[i] & 0xfe) == 0xe8) {
-      f = i + 1;
-    } else if (d[i] == 0x0f && (d[i + 1] & 0xf0) == 0x80) {
-      f = i + 2;
-    } else if ((d[i] & 0xc7) == 0x05) {
-      u8 o = d[i - 1];
-      if (o != 0x8d && o != 0x8b && o != 0x89 && o != 0x10 && o != 0x11 &&
-          o != 0x28 && o != 0x29 && o != 0x6f && o != 0x7f && o != 0x03 &&
-          o != 0x3b && o != 0x58 && o != 0x59) {
-        continue;
-      }
-      f = i + 1;
-    } else {
-      continue;
-    }
-    if (f + 4 > n) break;
-    if (d[f + 3] == 0x00 || d[f + 3] == 0xff) {
-      u32 a = d[f] | d[f + 1] << 8 | d[f + 2] << 16 | (u32)d[f + 3] << 24;
-      a = forward ? a + f : a - f;
+  CMX t;
+  for (u32 i = 0; i < sizeof(t); ++i) ((u8*)&t)[i] = 0;
+  for (u32 i = 0; i + 4 <= n; ++i) {
+    if (t.x[X_LEFT] == 4 && (d[i + 3] == 0x00 || d[i + 3] == 0xff) &&
+        (t.x[X_KIND] == 8 ? (t.x[X_MODRM] & 0xc7) == 5 :
+         t.x[X_KIND] == 9 && (t.op - 0xe9 < 2 || t.op - 0x181 < 16))) {
+      u32 a = d[i] | d[i + 1] << 8 | d[i + 2] << 16 | (u32)d[i + 3] << 24;
+      a = forward ? a + i : a - i;
       a &= 0x01ffffff;
       if (a & 0x01000000) a |= 0xff000000;
-      d[f] = a;
-      d[f + 1] = a >> 8;
-      d[f + 2] = a >> 16;
-      d[f + 3] = a >> 24;
+      d[i] = a;
+      d[i + 1] = a >> 8;
+      d[i + 2] = a >> 16;
+      d[i + 3] = a >> 24;
     }
-    i = f + 3;
+    cm_insn(&t, d[i]);
   }
 }
 
