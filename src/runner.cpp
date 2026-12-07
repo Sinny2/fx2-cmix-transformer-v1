@@ -1033,7 +1033,7 @@ int main(int argc, char** argv) {
     selfextract_decomp();
 
     // run compression
-    std::cout << "Running cmix decompression..." << std::endl;
+    printf("Running cmix decompression...\n");
     input_path = ".ready4cmix_decomp";
     output_path = ".input_decomp" ;
     dictionary = fopen(".dict", "rb");//_decomp
@@ -1042,7 +1042,7 @@ int main(int argc, char** argv) {
         &input_bytes, &output_bytes, extraction, ".tfweights")) {
       return Help();
     }
-    std::cout << "Cmix decompression finished" << std::endl;
+    printf("Cmix decompression finished\n");
 
     split4Decomp();
 
@@ -1149,7 +1149,7 @@ int main(int argc, char** argv) {
     selfextract_decomp();
 
     // run compression
-    std::cout << "Running cmix decompression..." << std::endl;
+    printf("Running cmix decompression...\n");
     input_path = ".ready4cmix_decomp";
     output_path = ".input_decomp" ;
     dictionary = fopen(".dict", "rb");//_decomp
@@ -1158,7 +1158,7 @@ int main(int argc, char** argv) {
         &input_bytes, &output_bytes, extraction, ".tfweights")) {
       return 1;
     }
-    std::cout << "Cmix decompression finished" << std::endl;
+    printf("Cmix decompression finished\n");
 
     split4Decomp();
 

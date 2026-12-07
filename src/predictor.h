@@ -16,7 +16,6 @@
 #include "models/ppmd.h"
 #include "models/bracket.h"
 #include "models/fxcmv1.h"
-#include "mixer/lstm.h"
 #include "contexts/context-hash.h"
 #include "contexts/bracket-context.h"
 #include "contexts/sparse.h"

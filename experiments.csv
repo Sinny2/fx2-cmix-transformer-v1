@@ -19,3 +19,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 8,KEEP,enwik_2m,3349578,1.01032,581.44,582.06,5709,[payload=252581 stub=3096997 tf=1.250846] the ppmd's bit probability as a direct input of the final mixers
 9,KEEP,enwik6,3208171,1.00782,253.34,342.83,5691,[payload=125978 stub=3082193 tf=1.272492] lean decompressor: compress-only code; developer options and asserts out of the binary; compressor front end is a separate program
 9,KEEP,enwik_2m,3334774,1.01032,512.42,591.87,5709,[payload=252581 stub=3082193 tf=1.250846] lean decompressor: compress-only code; developer options and asserts out of the binary; compressor front end is a separate program
+10,KEEP,enwik6,3194299,1.00782,280.97,317.34,5691,[payload=125978 stub=3068321 tf=1.272492] lstm removed: the embedded dictionary is coded with the ppmd's distribution in its place
+10,KEEP,enwik_2m,3320902,1.01032,532.23,585.24,5709,[payload=252581 stub=3068321 tf=1.250846] lstm removed: the embedded dictionary is coded with the ppmd's distribution in its place

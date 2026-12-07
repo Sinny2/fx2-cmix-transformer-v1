@@ -397,13 +397,12 @@ void Predictor::AddMixers() {
   for (unsigned int i = 0; i < vocab_.size(); ++i) {
     if (vocab_[i]) ++vocab_size;
   }
-  // With the transformer the lstm is never run: the byte mixer only carries
-  // the externally set distribution, so the lstm (and its memory) is not
-  // allocated. Nothing after this point draws from rand(), so skipping the
-  // lstm's initialization does not shift any other model's random state.
-  byte_mixer_.emplace(1, manager_.bit_context_, vocab_,
-      vocab_size, transformer_ ? nullptr :
-      new Lstm(vocab_size, vocab_size, 200, 1, 128, 0.03, 10));
+  // The byte mixer only carries a byte-level distribution set from outside:
+  // the transformer's, or, without transformer weights (the embedded
+  // dictionary is coded that way), the ppmd's own. cmix's online-trained
+  // lstm used to produce it in the second case; it was 11KB of the packed
+  // binary for 0.8KB of dictionary.
+  byte_mixer_.emplace(manager_.bit_context_, vocab_);
 
   for (int i = 0; i < 2; ++i) {
     layers_.emplace_back(sigmoid_,
@@ -411,7 +410,7 @@ void Predictor::AddMixers() {
   }
 
   unsigned long long input_size = GetNumModels();
-  std::cout << "num models " << input_size << "\n";
+  printf("num models %llu\n", input_size);
   layers_[0].SetNumModels(input_size);
 
   AddMixer(0, manager_.mx9, 0.005); 
@@ -786,12 +785,14 @@ void Predictor::Perceive(int bit) {
       if (transformer_) {
         TransformerByteUpdate();
       } else {
+        // No transformer: the ppmd's distribution takes its place.
         const std::valarray<float>& p = byte_model_->BytePredict();
-        for (unsigned int j = 0; j < 256; ++j) {
-          byte_mixer_->SetInput(j,p[j]);
+        for (unsigned int i = 0; i < vocab_size_; ++i) {
+          float prob = p[vocab_bytes_[i]];
+          if (!(prob >= 1e-6f)) prob = 1e-6f;
+          probs_scratch_[i] = prob;
         }
-
-        byte_mixer_->ByteUpdate();
+        byte_mixer_->SetProbs(probs_scratch_.data());
       }
     } else {
       // --load-transformer-probs: the ppmd and the transformer are not run;
