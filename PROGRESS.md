@@ -100,3 +100,4 @@ transformer.
 | iter | status | change | enwik6 total | enwik_2m total | note |
 |---|---|---|---|---|---|
 | 0 | BASELINE | upstream + prefix-safe `-e` pipeline, `bench.sh`, dev tools | 3,354,928 (payload 126,180, 1.00944 bpc, 363 s / 368 s, 5.7 GB) | 3,481,671 (payload 252,923, 1.01169 bpc, 642 s / 648 s, 5.7 GB) | both round trips sha256-identical; times taken with two jobs sharing the VM |
+| 1 | KEEP | pack the binary with `upx --ultra-brute` (LZMA) instead of `-9` (NRV): 197,984 -> 168,640 bytes | 3,325,584 (**-29,344**) | 3,452,327 (**-29,344**) | payload identical; unpacking adds milliseconds |

@@ -63,6 +63,16 @@ struct Options {
   float final_lr = 0.002f;
   float final_w = 0.5f;
   int skip_mixers = 0;      // bitmask of first-layer mixers to drop
+  int l1_ctx = 0;           // context of the second-layer mixer, see L1Context
+  bool l1_inherit = false;  // a second-layer weight set seen for the first
+                            // time starts as a copy of a set trained on
+                            // every bit instead of from zero
+  int l1b_ctx = -1;         // >=0: a second second-layer mixer with this
+                            // context; the two are averaged (stretch domain)
+  float tf_eps = 0;         // >0: exact logit of the transformer's bit
+                            // probability clamped to [eps, 1-eps], instead of
+                            // the table logit clamped at 1e-4
+  float st_max = 0;         // >0: clamp of stretched values (default ~12.2)
 };
 
 float SlowLogit(float p) { return log(p / (1 - p)); }
@@ -116,6 +126,31 @@ double Cost(float p, int bit) {
   return -log2(bit ? q : 1 - q);
 }
 
+// Candidate contexts for the second-layer mixer. conf is the transformer's
+// stretched bit probability, c0 the bits of the current byte seen so far
+// (with a leading 1), c1 the previous byte.
+unsigned int L1Context(int mode, float tf_st, unsigned int c0, unsigned int c1,
+    int bpos) {
+  int q = (int)(fabsf(tf_st) * 1.25f);  // 0..15 for |st| <= 12.2
+  if (q > 15) q = 15;
+  int q2 = (int)((tf_st + 12.5f) * 1.2f);  // signed, 0..30
+  if (q2 < 0) q2 = 0;
+  if (q2 > 30) q2 = 30;
+  switch (mode) {
+    case 0: return 0;
+    case 1: return q;
+    case 2: return bpos;
+    case 3: return q * 8 + bpos;
+    case 4: return c0;
+    case 5: return q2;
+    case 6: return q2 * 8 + bpos;
+    case 7: return c0 * 16 + q;
+    case 8: return c1;
+    case 9: return c1 * 8 + bpos;
+  }
+  return 0;
+}
+
 struct Result {
   std::string name;
   double total = 0, tf_only = 0, mismatch = 0;
@@ -125,8 +160,9 @@ struct Result {
 Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   Result r;
   r.name = o.name;
-  const float smin = SlowLogit(0.5f / 100001), smax =
+  float smin = SlowLogit(0.5f / 100001), smax =
       SlowLogit(100000.5f / 100001);
+  if (o.st_max > 0) smin = -o.st_max, smax = o.st_max;
   auto clamp = [&](float v) { return v > smax ? smax : v < smin ? smin : v; };
 
   std::vector<Mixer> m0(kMixers);
@@ -141,6 +177,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   m1.lr = o.lr1 * o.lr1_scale;
   m1.base.assign(m1.n_in, 0.0f);
   (*m1.Get(0))[kMixers + 1] = o.tf_init;
+  Mixer m1b = m1, m1g = m1;
+  unsigned int c1 = 0;
+  int bpos = 0;
   SSE sse;
 
   // final_mode 1: a two-input mixer of the SSE output and the transformer,
@@ -160,6 +199,11 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     memcpy(&tf_raw, rec + kMixers * 4 + kInputs * 4, 4);
     memcpy(&p_ref, rec + kMixers * 4 + kInputs * 4 + 4, 4);
     int bit = rec[kRecord - 1];
+    if (o.tf_eps > 0) {
+      float t = tf_raw < o.tf_eps ? o.tf_eps :
+          tf_raw > 1 - o.tf_eps ? 1 - o.tf_eps : tf_raw;
+      in[kTfIndex] = SlowLogit(t);
+    }
 
     for (int i = 0; i < kMixers; ++i) {
       if (o.skip_mixers >> i & 1) {
@@ -171,7 +215,15 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     in1[kMixers] = clamp(in[kFxcmIndex]);
     in1[kMixers + 1] = clamp(in[kTfIndex]);
-    float st1 = m1.Mix(0, in1, nullptr);
+    unsigned int k1 = L1Context(o.l1_ctx, in[kTfIndex], c0, c1, bpos);
+    unsigned int k1b = L1Context(o.l1b_ctx, in[kTfIndex], c0, c1, bpos);
+    if (o.l1_inherit) {
+      m1g.Mix(0, in1, nullptr);
+      if (!m1.map.count(k1)) *m1.Get(k1) = *m1g.Get(0);
+      if (o.l1b_ctx >= 0 && !m1b.map.count(k1b)) *m1b.Get(k1b) = *m1g.Get(0);
+    }
+    float st1 = m1.Mix(k1, in1, nullptr);
+    if (o.l1b_ctx >= 0) st1 = 0.5f * (st1 + m1b.Mix(k1b, in1, nullptr));
     float p = Logistic(st1);
     if (!o.no_sse) p = sse.Predict(p);
     float fst = 0, fa = 0, fb = 0;
@@ -198,7 +250,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       if (o.skip_mixers >> i & 1) continue;
       m0[i].Perceive(ctx[i], in.data(), extra, bit);
     }
-    m1.Perceive(0, in1, nullptr, bit);
+    m1.Perceive(k1, in1, nullptr, bit);
+    if (o.l1_inherit) m1g.Perceive(0, in1, nullptr, bit);
+    if (o.l1b_ctx >= 0) m1b.Perceive(k1b, in1, nullptr, bit);
     if (!o.no_sse) sse.Perceive(bit);
     if (o.final_mode == 1) {
       float err = (Logistic(fst) - bit) * o.final_lr;
@@ -206,14 +260,17 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       fw[2 * c0 + 1] -= err * fb;
     }
     c0 += c0 + bit;
-    if (c0 >= 256) c0 = 1;
+    bpos = (bpos + 1) & 7;
+    if (c0 >= 256) c1 = c0 & 255, c0 = 1;
   }
   return r;
 }
 
 void Print(const Result& r) {
-  printf("%-28s %10.0f bytes  (tf alone %10.0f)  mean|p-p_ref| %.2e\n   tenths:",
-      r.name.c_str(), r.total / 8, r.tf_only / 8, r.mismatch);
+  double half = 0;
+  for (int i = 5; i < 10; ++i) half += r.tenth[i];
+  printf("%-28s %10.0f bytes  2nd half %8.0f  (tf alone %10.0f)  sum|p-p_ref| %.2e\n   tenths:",
+      r.name.c_str(), r.total / 8, half / 8, r.tf_only / 8, r.mismatch);
   for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tenth[i] / 8);
   printf("\n   tf    :");
   for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tf_tenth[i] / 8);
@@ -267,6 +324,11 @@ int main(int argc, char** argv) {
       else if (k == "flr") o.final_lr = v;
       else if (k == "fw") o.final_w = v;
       else if (k == "skip") o.skip_mixers = v;
+      else if (k == "tfeps") o.tf_eps = v;
+      else if (k == "l1") o.l1_ctx = v;
+      else if (k == "l1b") o.l1b_ctx = v;
+      else if (k == "inherit") o.l1_inherit = v != 0;
+      else if (k == "stmax") o.st_max = v;
       else {
         fprintf(stderr, "unknown option %s\n", k.c_str());
         return 1;

@@ -94,7 +94,11 @@ check_no_recip_estimate() {
 }
 check_no_recip_estimate ./cmix
 
- upx-ucl -9 cmix
+# Every byte of the packed binary is part of the archive. --ultra-brute tries
+# all of UPX's methods and filters; LZMA wins and is ~30KB smaller than the
+# default NRV at -9. Unpacking it at start-up takes a few milliseconds.
+upx-ucl --ultra-brute cmix
+upx-ucl -t cmix
 
 # this is a directory where the compressor binary will be placed 
 DIR=run
