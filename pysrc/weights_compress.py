@@ -33,8 +33,14 @@ convert / verify from the command line (run from the repository root):
 v2 file to v3 and is the only command that works without torch)
 
 format v3, magic FX2TFWC3: v2 with better adaptive bit models, see the
-comment above MAGIC_V3.  it is the format the compressor embeds and the only
-one the C++ decoder still reads.
+comment above MAGIC_V3.  it is the format with named tensors that the C++
+decoder still reads (cpp_infer's own tools).
+
+format v4, no magic: what the compressor embeds.  the payloads of v3 and
+nothing else, in the order the C++ loader asks for the tensors; see the
+comment above stream_order.
+    python -m pysrc.weights_compress convert4 models/x.tfwc3 models/x.tfwc4
+(works without torch)
 """
 
 import struct
@@ -964,6 +970,172 @@ def round_f32_v3(source: str, target: str, mantissa_bits: int) -> None:
         assert np.array_equal(decoded[name][1], array), name
 
 
+# --- format v4: a headerless stream ------------------------------------------
+#
+# The C++ loader of the submission (OptModel::load in
+# cpp_infer/src/opt/arena_build.cpp) asks for every tensor exactly once, by
+# name, dtype and shape, in a fixed order.  A v4 file is the range-coded
+# payloads of v3 in that order and nothing else: no magic, no tensor count, no
+# names, no dtypes, no shapes, no encoding codes (int8 tensors use the int4
+# tree, bf16 tensors the hi/lo byte models, float32/int32 tensors the byte
+# planes).  Not in the file at all: rope.sin/rope.cos (recomputed, as in v3)
+# and config.ints/config.kimi (the loader only compared them with its own
+# compile-time constants).  The first byte of the range coder's output, which
+# is always zero, is dropped as well.
+#
+# Without names and shapes a v4 file cannot be read on its own:
+# read_tensor_file_v4 needs the (name, dtype, shape) list of the stream, i.e.
+# the v3 file it was made from.
+
+
+def stream_order(tensors: dict[str, tuple[int, np.ndarray]]) -> list[str]:
+    """the names of the stored tensors in the order OptModel::load asks for
+    them; must stay in sync with cpp_infer/src/opt/arena_build.cpp"""
+    names: list[str] = []
+
+    def site(prefix: str) -> None:
+        names.extend(
+            prefix + suffix
+            for suffix in (".weight.q", ".weight.scale", ".quantize_activation.scale")
+        )
+
+    site("prior_embedding")
+    names.append("skip_connection_weights.value")
+    kimi = tensors["config.kimi"][1]
+    for layer in range(len(kimi)):
+        b = f"blocks.{layer}."
+        names.append(b + "residual_stream_coefficient.value")
+        names.append(b + "token_embedding_coefficient.value")
+        a = b + "attention."
+        if kimi[layer] != 0:
+            for proj in (
+                "query_projection",
+                "key_projection",
+                "value_projection",
+                "forget_gate_projection.up",
+                "forget_gate_projection.down",
+                "output_gate_projection.up",
+                "output_gate_projection.down",
+            ):
+                site(a + proj)
+            names.append(a + "beta_projection.weight")
+            for conv in ("query", "key", "value"):
+                names.append(a + conv + "_convolution.weight")
+            names.append(a + "dt_bias")
+            names.append(a + "output_fused_norm_gate.weight")
+            names.append(a + "log_baseline_decay_rate")
+            site(a + "output_projection")
+        else:
+            for proj in (
+                "query_projection",
+                "key_projection",
+                "value_projection",
+                "output_projection",
+            ):
+                site(a + proj)
+            for what in ("queries", "keys", "values"):
+                names.append(a + "quantize_" + what + ".scale")
+        site(b + "mlp.up")
+        site(b + "mlp.down")
+    site("unembedding")
+    names.append("embedding.weight.q")
+    names.append("embedding.weight.scale")
+    names.append("rope.inv_freq")
+
+    not_stored = {"config.ints", "config.kimi", "rope.sin", "rope.cos"}
+    assert len(set(names)) == len(names)
+    assert set(names) == set(tensors) - not_stored, (
+        set(names) ^ (set(tensors) - not_stored)
+    )
+    return names
+
+
+def write_tensor_file_v4(
+    filename: str, entries: list[tuple[str, int, np.ndarray]]
+) -> None:
+    """`entries`: the stored tensors in stream order"""
+    enc = BinEncoder3()
+    m = _Models3()
+    for name, dtype_code, array in entries:
+        assert array.dtype == _DTYPE_TO_NUMPY[dtype_code], name
+        data = np.ascontiguousarray(array)
+        if dtype_code == DTYPE_INT8:
+            values = data.astype(np.int32).ravel() + 7
+            assert values.min() >= 0 and values.max() <= 14, name
+            for v in values.tolist():
+                enc.encode_tree3(m.int4, 0, 4, v)
+        elif dtype_code == DTYPE_BF16_BITS:
+            for v in data.reshape(-1).tolist():
+                hi = v >> 8
+                enc.encode_tree3(m.bf16_hi, 0, 8, hi)
+                enc.encode_tree3(m.bf16_lo, hi * 256, 8, v & 0xFF)
+        else:
+            assert dtype_code in (DTYPE_FLOAT32, DTYPE_INT32), name
+            for i, b in enumerate(data.tobytes()):
+                enc.encode_tree3(m.plane, (i & 3) * 256, 8, b)
+    stream = enc.finish()
+    assert stream[0] == 0
+    with open(filename, "wb") as f:
+        f.write(stream[1:])
+
+
+def read_tensor_file_v4(
+    filename: str, template: list[tuple[str, int, tuple]]
+) -> dict[str, tuple[int, np.ndarray]]:
+    """`template`: (name, dtype code, shape) of the stored tensors in stream
+    order"""
+    with open(filename, "rb") as f:
+        dec = BinDecoder3(b"\0" + f.read())
+    m = _Models3()
+    tensors: dict[str, tuple[int, np.ndarray]] = {}
+    for name, dtype_code, shape in template:
+        count = int(np.prod(shape)) if len(shape) else 1
+        dtype = np.dtype(_DTYPE_TO_NUMPY[dtype_code])
+        if dtype_code == DTYPE_INT8:
+            array = np.array(
+                [dec.decode_tree3(m.int4, 0, 4) - 7 for _ in range(count)],
+                dtype=np.int8,
+            ).reshape(shape)
+        elif dtype_code == DTYPE_BF16_BITS:
+            vals = np.empty(count, dtype=np.uint16)
+            for i in range(count):
+                hi = dec.decode_tree3(m.bf16_hi, 0, 8)
+                lo = dec.decode_tree3(m.bf16_lo, hi * 256, 8)
+                vals[i] = (hi << 8) | lo
+            array = vals.reshape(shape)
+        else:
+            raw = bytes(
+                dec.decode_tree3(m.plane, (i & 3) * 256, 8)
+                for i in range(count * 4)
+            )
+            array = np.frombuffer(raw, dtype=dtype).reshape(shape)
+        tensors[name] = (dtype_code, array)
+    return tensors
+
+
+def convert_v4(source: str, target: str) -> None:
+    """FX2TFWC3 file -> v4 stream, verified by decoding it again"""
+    encodings: dict[str, int] = {}
+    tensors = read_tensor_file_v3(source, encodings)
+    by_dtype = {
+        DTYPE_INT8: ENC_INT4,
+        DTYPE_BF16_BITS: ENC_BF16,
+        DTYPE_FLOAT32: ENC_PLANE4,
+        DTYPE_INT32: ENC_PLANE4,
+    }
+    entries = []
+    for name in stream_order(tensors):
+        code, array = tensors[name]
+        assert encodings[name] == by_dtype[code], name
+        entries.append((name, code, array))
+    write_tensor_file_v4(target, entries)
+    template = [(name, code, array.shape) for name, code, array in entries]
+    decoded = read_tensor_file_v4(target, template)
+    for name, code, array in entries:
+        assert decoded[name][0] == code, name
+        assert np.array_equal(decoded[name][1], array), name
+
+
 def _entries_from_reference(filename: str) -> list[tuple[str, int, np.ndarray]]:
     """reference-file tensors in file order (read_tensor_file keeps order:
     python dicts preserve insertion order)"""
@@ -1003,7 +1175,7 @@ def main() -> None:
 
     usage = (
         "usage: python -m pysrc.weights_compress"
-        " {compress|compress1|compress3|recompress3|decompress|verify}"
+        " {compress|compress1|compress3|recompress3|convert4|decompress|verify}"
         " <input> <output|compressed>"
     )
     if len(sys.argv) == 5 and sys.argv[1] == "round3":
@@ -1019,8 +1191,8 @@ def main() -> None:
         sys.exit(usage)
     command, a, b = sys.argv[1:]
     if command not in (
-        "compress", "compress1", "compress3", "recompress3", "decompress",
-        "verify",
+        "compress", "compress1", "compress3", "recompress3", "convert4",
+        "decompress", "verify",
     ):
         sys.exit(usage)
 
@@ -1036,7 +1208,14 @@ def main() -> None:
                 else f"error: input file {path!r} is not a regular file"
             )
 
-    if command == "recompress3":
+    if command == "convert4":
+        convert_v4(a, b)
+        print(
+            f"{a} ({os.path.getsize(a)} bytes) -> {b} "
+            f"({os.path.getsize(b)} bytes), headerless stream, decoded again "
+            "and compared"
+        )
+    elif command == "recompress3":
         recompress_v3(a, b)
         print(
             f"{a} ({os.path.getsize(a)} bytes) -> {b} "

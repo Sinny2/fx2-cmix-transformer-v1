@@ -97,6 +97,9 @@ struct Options {
                             // probability clamped to [eps, 1-eps], instead of
                             // the table logit clamped at 1e-4
   float st_max = 0;         // >0: clamp of stretched values (default ~12.2)
+  std::vector<int> drop;    // first-layer inputs replaced by 0, as pairs
+                            // first:last (drop=432:458), to see what a
+                            // model contributes
 };
 
 float SlowLogit(float p) { return log(p / (1 - p)); }
@@ -257,6 +260,9 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     memcpy(&tf_raw, rec + kMixers * 4 + kInputs * 4, 4);
     memcpy(&p_ref, rec + kMixers * 4 + kInputs * 4 + 4, 4);
     int bit = rec[kRecord - 1];
+    for (size_t j = 0; j + 1 < o.drop.size(); j += 2) {
+      for (int k = o.drop[j]; k <= o.drop[j + 1]; ++k) in[k] = 0;
+    }
     if (o.tf_eps > 0) {
       float t = tf_raw < o.tf_eps ? o.tf_eps :
           tf_raw > 1 - o.tf_eps ? 1 - o.tf_eps : tf_raw;
@@ -458,6 +464,15 @@ int main(int argc, char** argv) {
         const char* q = kv.c_str() + eq + 1;
         while (*q) {
           o.l0_extra.push_back(atoi(q));
+          while (*q && *q != ':') ++q;
+          if (*q) ++q;
+        }
+        continue;
+      }
+      if (k == "drop") {
+        const char* q = kv.c_str() + eq + 1;
+        while (*q) {
+          o.drop.push_back(atoi(q));
           while (*q && *q != ':') ++q;
           if (*q) ++q;
         }

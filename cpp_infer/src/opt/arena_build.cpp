@@ -23,6 +23,57 @@ namespace {
 
 constexpr size_t round64(size_t x) { return (x + 63) & ~size_t(63); }
 
+// Where OptModel::load gets its tensors from. It asks for each tensor
+// exactly once, by name, type and shape, in a fixed order.
+#ifdef FX2_WEIGHTS_STREAM
+// The submission: a headerless stream of the tensors in the order of the
+// get() calls below (WeightsStream in weights_io.h). The names are not
+// needed, so they are not even built: TName is empty.
+struct TName {
+  TName(const char*) {}
+  TName operator+(const char*) const { return *this; }
+  TName operator+(int) const { return *this; }
+};
+
+struct Source {
+  WeightsStream stream;
+  explicit Source(const char* path) : stream(path) {}
+  const WTensor& get(const TName&, uint8_t dtype,
+                     std::initializer_list<uint32_t> shape) {
+    return stream.get(dtype, shape);
+  }
+};
+#else
+// The developer formats, which store named tensors: the raw FX2TFW01 file
+// and the losslessly compressed FX2TFWC1-3 files (bit-identical tensors
+// either way).
+struct TName {
+  std::string s;
+  TName(const char* c) : s(c) {}
+  TName(std::string str) : s(std::move(str)) {}
+  TName operator+(const char* c) const { return TName(s + c); }
+  TName operator+(int i) const { return TName(s + std::to_string(i)); }
+};
+
+struct Source {
+  WeightsFile wf;
+  explicit Source(const char* path) {
+    char magic[8] = {0};
+    if (FILE* f = std::fopen(path, "rb")) {
+      if (std::fread(magic, 1, 8, f) != 8) magic[0] = 0;
+      std::fclose(f);
+    }
+    wf = std::memcmp(magic, "FX2TFWC", 7) == 0
+             ? WeightsFile::load_compressed(path)
+             : WeightsFile::load(path);
+  }
+  const WTensor& get(const TName& name, uint8_t dtype,
+                     std::initializer_list<uint32_t> shape) {
+    return wf.get(name.s, dtype, shape);
+  }
+};
+#endif
+
 }  // namespace
 
 void HugeBuf::alloc(size_t n) {
@@ -40,18 +91,11 @@ HugeBuf::~HugeBuf() {
 }
 
 void OptModel::load(const char* weights_path) {
-  // accept both the raw FX2TFW01 file and the losslessly compressed
-  // FX2TFWC1/FX2TFWC2 files (bit-identical tensors either way)
-  char magic[8] = {0};
-  if (FILE* f = std::fopen(weights_path, "rb")) {
-    if (std::fread(magic, 1, 8, f) != 8) magic[0] = 0;
-    std::fclose(f);
-  }
-  WeightsFile wf = std::memcmp(magic, "FX2TFWC", 7) == 0
-                       ? WeightsFile::load_compressed(weights_path)
-                       : WeightsFile::load(weights_path);
+  Source wf(weights_path);
 
-  {  // config sanity (same checks as the naive loader)
+#ifndef FX2_WEIGHTS_STREAM
+  {  // config sanity (same checks as the naive loader); the stream has no
+     // config tensors
     const WTensor& ci = wf.get("config.ints", DT_I32, {11});
     const int32_t want[11] = {V, D, NL, DH, NH, DMLP, 1024, DH, NH, 4, 10000};
     for (int i = 0; i < 11; i++)
@@ -60,6 +104,7 @@ void OptModel::load(const char* weights_path) {
     for (int i = 0; i < NL; i++)
       if ((ck.i32()[i] != 0) != KIMI_L[i]) die("config.kimi mismatch");
   }
+#endif
 
   pool.alloc(size_t(16) << 20);
   size_t off = 0;
@@ -72,7 +117,7 @@ void OptModel::load(const char* weights_path) {
   };
 
   // dense arena site in stream order
-  auto qsite = [&](const std::string& prefix, int d_out, int d_in,
+  auto qsite = [&](const TName& prefix, int d_out, int d_in,
                    bool biased) -> QSite {
     const WTensor& wq =
         wf.get(prefix + ".weight.q", DT_I8,
@@ -93,7 +138,7 @@ void OptModel::load(const char* weights_path) {
   };
 
   // int4 sparse-column arena site (d_out must be 192): [fold | cols]
-  auto qsp4 = [&](const std::string& prefix, int d_in,
+  auto qsp4 = [&](const TName& prefix, int d_in,
                   float* s_act_out) -> QSparse4 {
     const WTensor& wq =
         wf.get(prefix + ".weight.q", DT_I8,
@@ -129,12 +174,12 @@ void OptModel::load(const char* weights_path) {
 
   int ki = 0, vi = 0;
   for (int l = 0; l < NL; l++) {
-    std::string b = "blocks." + std::to_string(l) + ".";
+    TName b = TName("blocks.") + l + ".";
     rsc[l] =
         wf.get(b + "residual_stream_coefficient.value", DT_F32, {1}).f32()[0];
     tec[l] =
         wf.get(b + "token_embedding_coefficient.value", DT_F32, {1}).f32()[0];
-    std::string a = b + "attention.";
+    TName a = b + "attention.";
 
     if (KIMI_L[l]) {
       KimiArenas& L = kimi[ki];
@@ -219,12 +264,19 @@ void OptModel::load(const char* weights_path) {
   {
     const WTensor& fi = wf.get("rope.inv_freq", DT_F32, {32});
     std::memcpy(inv_freq, fi.f32(), sizeof(inv_freq));
+#ifdef FX2_WEIGHTS_STREAM
+    rope_sin.resize(size_t(ROPE_LEN) * 32);
+    rope_cos.resize(size_t(ROPE_LEN) * 32);
+    WeightsStream::rope_table(inv_freq, ROPE_LEN, 32, 0, rope_sin.data());
+    WeightsStream::rope_table(inv_freq, ROPE_LEN, 32, 1, rope_cos.data());
+#else
     const WTensor& si = wf.get("rope.sin", DT_F32,
                                {static_cast<uint32_t>(ROPE_LEN), 32});
     const WTensor& co = wf.get("rope.cos", DT_F32,
                                {static_cast<uint32_t>(ROPE_LEN), 32});
     rope_sin.assign(si.f32(), si.f32() + size_t(ROPE_LEN) * 32);
     rope_cos.assign(co.f32(), co.f32() + size_t(ROPE_LEN) * 32);
+#endif
   }
 }
 

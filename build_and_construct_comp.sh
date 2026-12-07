@@ -141,7 +141,7 @@ rm ./dict.pre
 # cpp_infer/COMPRESSION.md) and are loaded directly in that format, so they
 # are appended as-is. The -m8 file has the float32 side tensors rounded to 8
 # mantissa bits (round3 in the same script), which is 53KB smaller.
-cp $ROOT/models/6m-q4-fp32-m8.tfwc3 ./comp_tfweights
+cp $ROOT/models/6m-q4-fp32-m8.tfwc4 ./comp_tfweights
 # The compressor image: the front end, followed by everything it needs to
 # build an archive -- the decompressor binary (which it also runs for the
 # modelling stage), the coded dictionary, and, as they are, the dictionary,

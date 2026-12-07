@@ -88,15 +88,16 @@ LFLAGS := -m64 -Wl,--gc-sections -std=c++17 -no-pie -Wl,--build-id=none -Wl,-z,n
 # The kernels require AVX2/FMA/F16C, which every ARCHFLAGS variant provides.
 CPPFLAGS_TRANSFORMER := -m64 -O3 -std=c++17 -Wall -Wextra -fno-math-errno -fdata-sections -ffunction-sections
 CPPFLAGS_TRANSFORMER += $(ARCHFLAGS) $(SIZEFLAGS) -fno-exceptions
+# The weights are embedded as a headerless stream (format v4, see
+# cpp_infer/src/weights_io.h): the loaders of the named-tensor formats
+# (weights_io.cpp and the v3 half of weights_io_compressed.cpp) are not built.
+CPPFLAGS_TRANSFORMER += -DFX2_WEIGHTS_STREAM
 # Code that only runs while the weights are loaded: -Os. This does not change
 # any value it computes (no -ffast-math here, and clang contracts a*b+c per
 # source expression, independently of the optimisation level).
 CPPFLAGS_TRANSFORMER_LOAD := $(filter-out -O3,$(CPPFLAGS_TRANSFORMER)) -Os
 
-TRANSFORMER_OBJS := tf_weights_io.o tf_weights_io_compressed.o tf_qmat_dense.o tf_qmat_sparse.o tf_attn.o tf_kda.o tf_glue.o tf_arena_build.o tf_model_opt.o
-
-tf_weights_io.o: cpp_infer/src/weights_io.cpp cpp_infer/src/weights_io.h
-	$(CC) $(CPPFLAGS_TRANSFORMER_LOAD) -c cpp_infer/src/weights_io.cpp -o $@
+TRANSFORMER_OBJS := tf_weights_io_compressed.o tf_qmat_dense.o tf_qmat_sparse.o tf_attn.o tf_kda.o tf_glue.o tf_arena_build.o tf_model_opt.o
 
 # load-time only: -Os keeps the range decoder at ~5KB of code (see
 # cpp_infer/Makefile)

@@ -56,4 +56,29 @@ struct WeightsFile {
                      std::initializer_list<uint32_t> shape) const;
 };
 
+#ifdef FX2_WEIGHTS_STREAM
+// The format the submission embeds (v4, pysrc/weights_compress.py convert4):
+// nothing but the range-coded tensor payloads, in the order the loader
+// (opt/arena_build.cpp) asks for them. The loader knows the type and the
+// shape of every tensor it asks for, and the payload encoding follows from
+// the type, so the file carries no names, no shapes and no magic; the rope
+// tables are not in it either (rope_table computes them).
+// weights_io_compressed.cpp; nothing of WeightsFile is linked in this mode.
+struct WeightsStream {
+  explicit WeightsStream(const char* path);
+  ~WeightsStream();
+  // decodes the next tensor of the stream. The reference stays valid until
+  // the WeightsStream is destroyed.
+  const WTensor& get(uint8_t dtype, std::initializer_list<uint32_t> shape);
+  // out[pos * n_freq + k] = sin (cos_bias 0) or cos (1) of pos * inv_freq[k],
+  // as CUDA computes them
+  static void rope_table(const float* inv_freq, size_t n_pos, size_t n_freq,
+                         int cos_bias, float* out);
+
+ private:
+  struct State;
+  State* s_;
+};
+#endif
+
 }  // namespace fx2

@@ -105,6 +105,40 @@ Tried and rejected for v3: contexts for the int4 weights (previous weight,
 row or column position, per-tensor models: all <= 1 KB, the weights are
 i.i.d. to within noise).
 
+## v4: a headerless stream (what the submission embeds since iteration 12)
+
+A v3 file spends 3,085 bytes on tensor names, dtypes and shapes, 12 on a
+magic and a tensor count, and stores two config tensors. None of that is
+information for the submission's loader: `OptModel::load`
+(`src/opt/arena_build.cpp`) asks for every tensor exactly once, in a fixed
+order, and states the dtype and shape it expects; the payload encoding
+follows from the dtype; the config tensors were only compared with
+compile-time constants.
+
+A v4 file is therefore just the range-coded payloads of v3 (same bit models,
+same limits) in the order of the loader's requests. With
+`-DFX2_WEIGHTS_STREAM` (the main `makefile` sets it) `arena_build.cpp` reads
+from a `WeightsStream` (`weights_io.h`), tensor names are not even built
+(`TName` is an empty type), and neither `weights_io.cpp` nor the v3 decoder
+is linked. Without the define everything is as before, so cpp_infer's own
+tools keep reading the named formats.
+
+    python -m pysrc.weights_compress convert4 models/x.tfwc3 models/x.tfwc4
+
+writes the stream in `stream_order()` (which mirrors the loader and asserts
+that it covers every stored tensor) and decodes it again to compare. A v4
+file cannot be decoded without that order and the shapes, i.e. without the
+v3 file it came from, which stays in `models/`.
+
+| | v3 | v4 |
+|---|---|---|
+| weights file | 2,844,425 | 2,841,161 (-3,264) |
+| decompressor binary, packed | 99,917 | 97,217 (-2,700) |
+
+Proof that the loader builds the same model from both: the compressed
+proxies are byte-identical and the transformer's loss is unchanged to the
+last printed digit (`experiments.csv`, iteration 11 vs 12).
+
 ## Rounding the float32 side tensors (lossy for the model, not for enwik9)
 
 Besides the 5.87M int4 weights the model has 28,281 float32 parameters

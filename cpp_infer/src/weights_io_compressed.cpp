@@ -12,6 +12,14 @@
 // The older FX2TFWC1/FX2TFWC2 formats are no longer decoded here (the
 // submission binary pays for every byte of code); pysrc/weights_compress.py
 // still reads them and converts them to v3.
+//
+// format v4 (compiled with -DFX2_WEIGHTS_STREAM, which is how the submission
+// is built; v3 is not decoded then): the same payload encodings and bit
+// models as v3 and nothing else -- no magic, no tensor count, no names, no
+// types, no shapes. The tensors follow each other in the order the loader
+// asks for them (WeightsStream::get in weights_io.h), and the loader says
+// what type and shape it expects. config.ints/config.kimi and the rope
+// tables are not in the stream.
 
 #include "weights_io.h"
 
@@ -20,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 namespace fx2 {
 
@@ -35,6 +44,7 @@ namespace {
   std::exit(1);
 }
 
+#ifndef FX2_WEIGHTS_STREAM
 size_t dtype_size(uint8_t dtype) {
   switch (dtype) {
     case DT_I8:
@@ -58,6 +68,8 @@ enum : uint8_t {
   ENC_ROPE_SIN = 4,
   ENC_ROPE_COS = 5,
 };
+
+#endif
 
 // --- bit-exact host port of CUDA libdevice __nv_sinf/__nv_cosf --------------
 // transcribed from the __nv_sinf/__nv_cosf LLVM IR of CUDA 13.0's
@@ -160,8 +172,8 @@ struct Bit {
 
 // count limits per model (pysrc/weights_compress.py _LIMIT_*)
 enum : uint32_t {
-  LIMIT_META = 126,
-  LIMIT_NAME = 4,
+  LIMIT_META = 126,  // v3 only
+  LIMIT_NAME = 4,    // v3 only
   LIMIT_INT4 = 1023,
   LIMIT_BF16_HI = 8,
   LIMIT_BF16_LO = 16,
@@ -174,8 +186,9 @@ struct BinDecoder {
   uint32_t range = 0xFFFFFFFFu;
   uint32_t code = 0;
 
+  // data: the encoder's output without its first byte (the initial zero
+  // cache of the carry propagation, which v3 files still carry)
   BinDecoder(const uint8_t* data, size_t len) : p(data), end(data + len) {
-    p++;  // the first byte is the encoder's initial zero cache
     for (int i = 0; i < 4; i++) code = (code << 8) | byte();
   }
   uint8_t byte() { return p < end ? *p++ : 0; }
@@ -211,6 +224,87 @@ struct BinDecoder {
     return node - (1u << nbits);
   }
 };
+
+#ifdef FX2_WEIGHTS_STREAM
+
+// the adaptive model set of the stream (pysrc/weights_compress.py _Models3
+// without the name and metadata models)
+struct Models {
+  std::vector<Bit> int4;     // 4-bit tree, symbols 0..14
+  std::vector<Bit> bf16_hi;  // byte tree
+  std::vector<Bit> bf16_lo;  // hi byte -> byte tree
+  std::vector<Bit> plane;    // 4 byte trees (byte position mod 4)
+
+  Models() : int4(16), bf16_hi(256), bf16_lo(256 * 256), plane(4 * 256) {}
+};
+
+}  // namespace
+
+struct WeightsStream::State {
+  std::vector<uint8_t> buf;
+  BinDecoder dec;
+  Models m;
+  std::vector<std::unique_ptr<WTensor>> tensors;
+
+  explicit State(std::vector<uint8_t> data)
+      : buf(std::move(data)), dec(buf.data(), buf.size()) {}
+};
+
+WeightsStream::WeightsStream(const char* path) {
+  std::vector<uint8_t> buf;
+  FILE* f = std::fopen(path, "rb");
+  if (!f) die("cannot open %s", path);
+  uint8_t chunk[4096];
+  size_t n;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0)
+    buf.insert(buf.end(), chunk, chunk + n);
+  std::fclose(f);
+  s_ = new State(std::move(buf));
+}
+
+WeightsStream::~WeightsStream() { delete s_; }
+
+const WTensor& WeightsStream::get(uint8_t dtype,
+                                  std::initializer_list<uint32_t> shape) {
+  BinDecoder& dec = s_->dec;
+  Models& m = s_->m;
+  s_->tensors.emplace_back(new WTensor);
+  WTensor& t = *s_->tensors.back();
+  t.dtype = dtype;
+  t.shape = shape;
+  size_t numel = 1;
+  for (uint32_t d : shape) numel *= d;
+  t.numel = numel;
+  if (dtype == DT_I8) {
+    t.data.resize(numel);
+    for (size_t k = 0; k < numel; k++)
+      t.data[k] =
+          uint8_t(int(dec.decode_tree(m.int4.data(), 4, LIMIT_INT4)) - 7);
+  } else if (dtype == DT_BF16) {
+    t.data.resize(numel * 2);
+    for (size_t k = 0; k < numel; k++) {
+      uint32_t hi = dec.decode_tree(m.bf16_hi.data(), 8, LIMIT_BF16_HI);
+      uint32_t lo = dec.decode_tree(&m.bf16_lo[hi * 256], 8, LIMIT_BF16_LO);
+      t.data[2 * k] = uint8_t(lo);  // little endian, like the v3 decoder
+      t.data[2 * k + 1] = uint8_t(hi);
+    }
+  } else {  // DT_F32, DT_I32
+    t.data.resize(numel * 4);
+    for (size_t k = 0; k < numel * 4; k++)
+      t.data[k] =
+          uint8_t(dec.decode_tree(&m.plane[(k & 3) * 256], 8, LIMIT_PLANE));
+  }
+  return t;
+}
+
+void WeightsStream::rope_table(const float* inv_freq, size_t n_pos,
+                               size_t n_freq, int cos_bias, float* out) {
+  for (size_t pos = 0; pos < n_pos; pos++)
+    for (size_t col = 0; col < n_freq; col++)
+      out[pos * n_freq + col] = sincosf_cuda(float(pos) * inv_freq[col], cos_bias);
+}
+
+#else  // !FX2_WEIGHTS_STREAM
 
 // the adaptive model set of the stream (pysrc/weights_compress.py _Models3)
 struct Models {
@@ -248,7 +342,8 @@ WeightsFile WeightsFile::load_compressed(const char* path) {
   uint32_t n_tensors;
   std::memcpy(&n_tensors, buf.data() + 8, 4);
 
-  BinDecoder dec(buf.data() + 12, buf.size() - 12);
+  if (size < 13) die("%s: too small", path);
+  BinDecoder dec(buf.data() + 13, buf.size() - 13);
   Models m;
 
   auto get_meta = [&]() -> uint8_t {
@@ -347,5 +442,7 @@ WeightsFile WeightsFile::load_compressed(const char* path) {
   }
   return wf;
 }
+
+#endif  // FX2_WEIGHTS_STREAM
 
 }  // namespace fx2
