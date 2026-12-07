@@ -9,3 +9,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 3,KEEP,enwik_2m,3365520,1.01176,644.68,647.30,5709,[payload=252939 stub=3112581 tf=1.250846] float32 side tensors of the transformer rounded to 8 mantissa bits
 4,KEEP,enwik6,3222299,1.00936,378.76,384.25,5690,[payload=126170 stub=3096129 tf=1.272492] binary diet: no unwind tables; non-PIE; no build-id/relro/segment padding; -Os for weight-loading code
 4,KEEP,enwik_2m,3349068,1.01176,667.11,641.91,5709,[payload=252939 stub=3096129 tf=1.250846] binary diet: no unwind tables; non-PIE; no build-id/relro/segment padding; -Os for weight-loading code
+5,KEEP,enwik6,3222457,1.00919,364.06,352.28,5691,[payload=126149 stub=3096308 tf=1.272492] exact logit of the transformer's bit probability beyond 1-1e-4 (was clamped)
+5,KEEP,enwik_2m,3349212,1.01162,624.95,614.79,5709,[payload=252904 stub=3096308 tf=1.250846] exact logit of the transformer's bit probability beyond 1-1e-4 (was clamped)

@@ -95,6 +95,31 @@ transformer.
 | **stub** | **3,228,748** | 3.2% of the enwik9 result |
 | enwik9 payload | ~97,196,000 | 1.326 bits per preprocessed token |
 
+## Decision rule for changes to the model (iterations 5 and later)
+
+Iterations 1-4 only touched the stub, so the proxies' `total_bytes` moved by
+exactly what enwik9's will. A change to the model is different: it adds a few
+hundred bytes of code to the stub once, and saves a fraction of the payload,
+which on a 1-2 MB proxy is 126-253 KB and on enwik9 is 97.2 MB. Judged by the
+raw proxy `total_bytes`, no modelling improvement smaller than ~0.2% could
+ever be kept, although each 0.01% is worth 9.7 KB on the real target.
+
+For these iterations KEEP therefore requires all of:
+
+1. both proxies round-trip (sha256), as always;
+2. the payload shrinks on **both** proxies;
+3. the projected enwik9 total shrinks: `d_stub + d_payload_2m * 384`
+   (384 = enwik9 payload / enwik_2m payload), i.e. the relative payload gain
+   measured on enwik_2m applied to enwik9's payload, minus the code it costs.
+
+The raw proxy totals are still logged; where they go up while the projection
+goes down, the table says so. The projection assumes the relative gain seen
+at 1-2 MB persists. `tools/mixsim` (exact replay of the mixing stages on a
+dump of their inputs; it predicted the three changes below to within 1 byte)
+is used to check that a gain is not a warm-up effect: it reports the second
+half of the proxy separately and can replay with the learning-rate schedule
+that enwik9 reaches after 25M bits.
+
 ## Iterations
 
 | iter | status | change | enwik6 total | enwik_2m total | note |
@@ -104,3 +129,4 @@ transformer.
 | 2 | KEEP | weights container v3 (`FX2TFWC3`): same contexts as v2, but 16-bit probabilities with a count-based adaptation rate instead of LZMA's 11-bit shift-5 model; v1/v2 decoders dropped from the binary. Weights 2,930,652 -> 2,897,798, binary 168,640 -> 168,044 | 3,292,134 (**-33,450**) | 3,418,877 (**-33,450**) | lossless re-encoding of the same tensors: payload and transformer loss identical |
 | 3 | KEEP | the transformer's 28,281 float32 side parameters rounded to 8 mantissa bits (`models/6m-q4-fp32-m8.tfwc3`): weights 2,897,798 -> 2,844,425 | 3,238,751 (**-53,383**; payload -10) | 3,365,520 (**-53,357**; payload +16) | lossy for the model only; transformer loss 1.272582 -> 1.272492 (enwik6), 1.250810 -> 1.250846 (enwik_2m): sample noise of either sign. Estimated systematic cost on enwik9 ~1 KB (see `cpp_infer/COMPRESSION.md`) |
 | 4 | KEEP | binary diet by build flags: no unwind tables, fixed-address executable instead of PIE, no build-id / RELRO / segment padding / `.eh_frame_hdr`, `-Os` for the code that only loads the weights. Packed binary 168,044 -> 151,592 | 3,222,299 (**-16,452**) | 3,349,068 (**-16,452**) | payload and transformer loss identical (the `-Os` load code computes the same values) |
+| 5 | KEEP (projected) | exact logit of the transformer's bit probability beyond 1 - 1e-4: the mixer input was clamped there, although the transformer is that certain for 28% of the bits and right. A 160-entry table indexed by float exponent and mantissa keeps the logit down to the mixers' own limit of 5e-6. No new run-time libm call | 3,222,457 (+158: payload **-21**, stub +179) | 3,349,212 (+144: payload **-35**, stub +179) | raw proxy totals go up by the 179 bytes of code; payload -0.017% / -0.014%. Projected enwik9: 179 - 35 x 384 = **-13.3 KB**. Simulator predicted -21 on enwik6 |

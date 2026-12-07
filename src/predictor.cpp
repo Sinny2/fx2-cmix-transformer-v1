@@ -520,7 +520,10 @@ float Predictor::Predict() {
   float byte_mixer_override = -1;
 
   if (byte_mixer_output == 0 || byte_mixer_output == 1) byte_mixer_override = byte_mixer_output;
-  layers_[0].SetInput(input_index++, byte_mixer_output);
+  // The transformer is routinely more certain than 1 - 1e-4, where SetInput
+  // clamps; its logit is kept down to the mixers' own limit (5e-6) instead.
+  layers_[0].SetStretchedInput(input_index++,
+      sigmoid_.WideLogit(byte_mixer_output));
   auto byte_mixer_index = input_index - 1;
 
   float auxiliary_average = Sigmoid::Logistic(layers_[0].Inputs()[fxcm_model_index]) + Sigmoid::Logistic(layers_[0].Inputs()[byte_mixer_index]);
