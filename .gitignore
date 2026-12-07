@@ -3,5 +3,6 @@ bench_work/
 run/
 pgo_data/
 /cmix
+/cmixc
 /progress.log
 pysrc/__pycache__/

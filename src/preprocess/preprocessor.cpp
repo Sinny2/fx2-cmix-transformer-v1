@@ -15,6 +15,7 @@ bool IsAscii(int byte) {
   return false;
 }
 
+#ifndef FX2_NO_MODEL
 void Pretrain(Predictor* p, FILE* dictionary) {
   if (dictionary == NULL) return;
   fseek(dictionary, 0L, SEEK_END);
@@ -48,6 +49,7 @@ void Pretrain(Predictor* p, FILE* dictionary) {
     }
   }
 }
+#endif
 
 Filetype detect(FILE* in, int n, Filetype type) {
   long start=ftell(in);

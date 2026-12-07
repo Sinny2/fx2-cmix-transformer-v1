@@ -17,3 +17,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 7,KEEP,enwik_2m,3349588,1.01056,574.58,550.16,5709,[payload=252641 stub=3096947 tf=1.250846] three final mixers averaged: +1 selected by transformer confidence; +1 by previous byte
 8,KEEP,enwik6,3222975,1.00782,329.87,318.57,5691,[payload=125978 stub=3096997 tf=1.272492] the ppmd's bit probability as a direct input of the final mixers
 8,KEEP,enwik_2m,3349578,1.01032,581.44,582.06,5709,[payload=252581 stub=3096997 tf=1.250846] the ppmd's bit probability as a direct input of the final mixers
+9,KEEP,enwik6,3208171,1.00782,253.34,342.83,5691,[payload=125978 stub=3082193 tf=1.272492] lean decompressor: compress-only code; developer options and asserts out of the binary; compressor front end is a separate program
+9,KEEP,enwik_2m,3334774,1.01032,512.42,591.87,5709,[payload=252581 stub=3082193 tf=1.250846] lean decompressor: compress-only code; developer options and asserts out of the binary; compressor front end is a separate program

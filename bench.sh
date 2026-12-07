@@ -34,16 +34,13 @@
 #                rest> tf=<transformer loss, nats/token>]".
 #
 # The input has to be a prefix of enwik9 (the transformer is trained on it).
-# `cmix -e` and the archive spend a constant ~1-1.5 minutes each decoding the
-# embedded dictionary before they start on the data; that is included in the
-# times, as it is for enwik9.
+# The archive spends a constant ~1-1.5 minutes decoding the embedded
+# dictionary before it starts on the data; that is included in the
+# decompression time, as it is for enwik9. (Up to iteration 8 `cmix -e` did
+# the same; since iteration 9 the compressor carries the dictionary as it
+# is.)
 #
 # Environment:
-#   ORDER_STORE (default 1)  passed to build_and_construct_comp.sh: embed the
-#       article order uncompressed in the compressor. It never reaches the
-#       archive, so total_bytes is unaffected, and it saves ~3.5 minutes per
-#       build and per compression run. Set to 0 for the exact submission
-#       build.
 #   BENCH_KEEP=1             keep the work directory (bench_work/...).
 set -uo pipefail
 
@@ -54,7 +51,7 @@ HEADER="iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_
 
 build() {
   mkdir -p "$WORK"
-  (cd "$ROOT" && ORDER_STORE="${ORDER_STORE:-1}" ./build_and_construct_comp.sh) \
+  (cd "$ROOT" && ./build_and_construct_comp.sh) \
       > "$WORK/build.log" 2>&1
   local rc=$?
   if [ $rc -ne 0 ]; then

@@ -204,8 +204,8 @@ void HalfFileReader::Read(float* values, size_t n) {
 
 Predictor::Predictor(const std::vector<bool>& vocab,
     const PredictorOptions& options) : manager_(),
-    sigmoid_(100001), vocab_(vocab), ppmd_only_(options.ppmd_only),
-    transformer_only_(options.transformer_only),
+    sigmoid_(100001), vocab_(vocab), ppmd_only_(kDevOptions && options.ppmd_only),
+    transformer_only_(kDevOptions && options.transformer_only),
     num_input_bytes_(options.num_input_bytes) {
   for (int i = 0; i < 256; ++i) {
     if (vocab_[i]) vocab_bytes_.push_back(i);
@@ -215,14 +215,15 @@ Predictor::Predictor(const std::vector<bool>& vocab,
   // transformer has produced anything — is counted the same way the byte
   // mixer's initial state makes it count outside --transformer-only.
   probs_scratch_.assign(vocab_size_, 1.0f);
-  if (options.transformer_only && options.transformer_weights.empty()) {
+  if (kDevOptions && options.transformer_only &&
+      options.transformer_weights.empty()) {
     Fail("--transformer-only runs the transformer, but no transformer "
         "weights are available");
   }
-  if (!options.save_ppmd_probs.empty()) {
+  if (kDevOptions && !options.save_ppmd_probs.empty()) {
     ppmd_probs_writer_.reset(new HalfFileWriter(options.save_ppmd_probs));
   }
-  if (!options.load_transformer_probs.empty()) {
+  if (kDevOptions && !options.load_transformer_probs.empty()) {
     // The loaded distributions stand in for the transformer's output, so the
     // transformer must be the model that would otherwise have run.
     if (options.transformer_weights.empty() && !ppmd_only_) {
@@ -235,8 +236,8 @@ Predictor::Predictor(const std::vector<bool>& vocab,
     // The loss of the loaded distributions is the transformer's loss.
     print_transformer_loss_ = true;
   }
-  if (!options.transformer_weights.empty() && !ppmd_only_ &&
-      !transformer_probs_reader_) {
+  if (!options.transformer_weights.empty() &&
+      !(kDevOptions && (ppmd_only_ || transformer_probs_reader_))) {
     for (int i = 0; i < 256; ++i) {
       tf_index_[i] = -1;
       if (!InEnwik9Vocab(i)) continue;
@@ -253,7 +254,7 @@ Predictor::Predictor(const std::vector<bool>& vocab,
     half_scratch_.resize(tf_bytes_.size());
     transformer_probs_.resize(tf_bytes_.size());
     print_transformer_loss_ = true;
-    if (!options.save_transformer_probs.empty()) {
+    if (kDevOptions && !options.save_transformer_probs.empty()) {
       transformer_probs_writer_.reset(
           new HalfFileWriter(options.save_transformer_probs));
     }
@@ -265,14 +266,14 @@ Predictor::Predictor(const std::vector<bool>& vocab,
   // 0xFF is not a vocabulary index, so the window cannot match the
   // separator before 15 real tokens have been seen.
   memset(separator_window_, 0xFF, sizeof(separator_window_));
-  if (ppmd_only_ || transformer_only_) {
+  if (kDevOptions && (ppmd_only_ || transformer_only_)) {
     AddPPMD();
     return;
   }
   AddBracket();
   // With load_transformer_probs the ppmd is not run: its mixer input is a
   // constant and the transformer's distributions come from the file.
-  if (!transformer_probs_reader_) AddPPMD();
+  if (!(kDevOptions && transformer_probs_reader_)) AddPPMD();
   fxcm_model_.emplace();
   AddWord();
   AddMatch();
@@ -475,7 +476,7 @@ void DumpWrite(const void* data, size_t size) {
 }  // namespace
 #endif
 float Predictor::Predict() {
-  if (ppmd_only_ || transformer_only_) {
+  if (kDevOptions && (ppmd_only_ || transformer_only_)) {
     float p = byte_model_->Predict()[0];
     // Keep the prediction away from 0 and 1 for the arithmetic coder.
     if (p < 0.001f) p = 0.001f;
@@ -657,7 +658,7 @@ void Predictor::TransformerByteUpdate() {
     FloatsToHalves(transformer_probs_.data(), half_scratch_.data(), n);
     HalvesToFloats(half_scratch_.data(), tf_scratch_.data(), n);
   }
-  if (transformer_probs_writer_) {
+  if (kDevOptions && transformer_probs_writer_) {
     transformer_probs_writer_->WriteHalves(half_scratch_.data(), n);
   }
   for (unsigned int i = 0; i < vocab_size_; ++i) {
@@ -703,7 +704,7 @@ void Predictor::AccumulateTransformerLoss() {
 }
 
 void Predictor::Perceive(int bit) {
-  if (ppmd_only_ || transformer_only_) {
+  if (kDevOptions && (ppmd_only_ || transformer_only_)) {
     byte_model_->Perceive(bit);
     // Mirrors how ContextManager::UpdateContexts maintains bit_context_,
     // which the ppmd reads the completed byte from.
@@ -715,7 +716,7 @@ void Predictor::Perceive(int bit) {
       // distribution the completed byte was predicted with.
       if (print_transformer_loss_) AccumulateTransformerLoss();
       byte_model_->ByteUpdate();
-      if (ppmd_probs_writer_) WritePpmdProbs();
+      if (kDevOptions && ppmd_probs_writer_) WritePpmdProbs();
       if (transformer_) TransformerByteUpdate();
       manager_.bit_context_ = 1;
     }
@@ -778,9 +779,9 @@ void Predictor::Perceive(int bit) {
       indirect_r_models_[i].ByteUpdate();
     }
 
-    if (byte_model_) {
+    if (!kDevOptions || byte_model_) {
       byte_model_->ByteUpdate();
-      if (ppmd_probs_writer_) WritePpmdProbs();
+      if (kDevOptions && ppmd_probs_writer_) WritePpmdProbs();
 
       if (transformer_) {
         TransformerByteUpdate();

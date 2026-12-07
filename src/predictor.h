@@ -46,6 +46,17 @@
 // values, in ascending order, are the transformer's tokens.
 bool InEnwik9Vocab(int byte);
 
+// The developer options (--ppmd-only, --transformer-only, --bytes-only,
+// --save-*, --load-transformer-probs, --transformer) and their help text are
+// only compiled into the binary with -DFX2_DEV_OPTIONS (`make DEV=1 cmix`).
+// The submission binary, which is part of the archive, is built without them:
+// every use is behind this constant, so the compiler drops the code.
+#ifdef FX2_DEV_OPTIONS
+const bool kDevOptions = true;
+#else
+const bool kDevOptions = false;
+#endif
+
 struct PredictorOptions {
   // Run only the ppmd model. Predict() returns the ppmd's bit prediction and
   // no other model is constructed or updated.

@@ -8,8 +8,8 @@
 //
 // 1. Build a compressor that writes the dump (every coded bit appends a
 //    record to ./mix.dump, see FX2_DUMP_MIX in src/predictor.cpp):
-//      make CFLAGS_DEFINES="-DSEED=923 -DUPDATE_LIMIT=3000 -DFX2_DUMP_MIX" cmix
-// 2. Run it on a preprocessed stream (the .ready4cmix that `cmix -e` or
+//      make DEV=1 CFLAGS_DEFINES="-DSEED=923 -DUPDATE_LIMIT=3000 -DFX2_DUMP_MIX" cmix
+// 2. Run it on a preprocessed stream (the .ready4cmix that `cmix -E` or
 //    tools/prep_forward leaves behind):
 //      ./cmix -c dictionary/english.dic .ready4cmix out --transformer weights
 // 3. clang++-17 -O3 -march=native -ffast-math -std=c++17 -w -I. \

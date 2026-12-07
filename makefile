@@ -2,7 +2,13 @@ CC = clang++-17
 
 ROOT_DIR:=$(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-CPPFLAGS_PART-THAT-SHOULD-BE-FAST := $(CFLAGS_DEFINES) -m64 -Wall -std=c++17 -ffp-model=fast -fno-exceptions -fno-threadsafe-statics -Wno-unknown-escape-sequence -Wno-unused-variable -ffp-model=fast -fno-exceptions -fno-threadsafe-statics -Wno-unneeded-internal-declaration -Wno-unused-but-set-variable -Wno-format 
+# DEV=1 compiles the developer options in (see kDevOptions in
+# src/predictor.h). Never for a submission: they cost ~10KB of archive.
+ifdef DEV
+DEVFLAGS := -DFX2_DEV_OPTIONS -DFX2_COMPRESSOR
+endif
+
+CPPFLAGS_PART-THAT-SHOULD-BE-FAST := $(CFLAGS_DEFINES) $(DEVFLAGS) -m64 -Wall -std=c++17 -ffp-model=fast -fno-exceptions -fno-threadsafe-statics -Wno-unknown-escape-sequence -Wno-unused-variable -ffp-model=fast -fno-exceptions -fno-threadsafe-statics -Wno-unneeded-internal-declaration -Wno-unused-but-set-variable -Wno-format 
 
 # Instruction set. The default is the portable AVX2 baseline x86-64-v3
 # (SSE*, AVX, AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, POPCNT) -- exactly what
@@ -56,7 +62,13 @@ CPPFLAGS_PART-THAT-SHOULD-BE-FAST += $(ARCHFLAGS)
 #   with or without them.
 # - A fixed-address executable instead of a PIE: no relative relocations for
 #   the dynamic loader to process, shorter address computations.
+# - No assert() outside the developer build: the checks, their messages and
+#   the function signatures they print are ~1KB of the packed binary. None
+#   of the asserted expressions has a side effect.
 SIZEFLAGS := -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pie
+ifndef DEV
+SIZEFLAGS += -DNDEBUG
+endif
 CPPFLAGS_PART-THAT-SHOULD-BE-FAST += $(SIZEFLAGS)
 
 CPPFLAGS_PART-THAT-CAN-BE-SLOW    := $(CPPFLAGS_PART-THAT-SHOULD-BE-FAST)
@@ -119,6 +131,13 @@ fast: src/coder/decoder.cpp src/coder/decoder.h src/coder/encoder.cpp src/coder/
 cmix: fast slow $(TRANSFORMER_OBJS)
 	$(CC) $(LFLAGS) bit-context.o bracket-context.o bracket.o byte-mixer.o byte-model.o combined-context.o context-hash.o context-manager.o decoder.o dictionary.o direct-hash.o direct.o encoder.o indirect-hash.o indirect.o interval-hash.o interval.o match.o mixer-input.o mixer.o nonstationary.o fxcmv1.o ppmd.o predictor.o preprocessor.o run-map.o runner.o sigmoid.o sparse.o sse.o $(TRANSFORMER_OBJS) -s -o cmix
 	rm -f *.o
+
+# The compressor front end: everything `cmix -e` does except the modelling
+# stage, for which it runs the decompressor binary (see src/compressor.cpp).
+# It is exact integer code and not part of the archive, so it is built
+# without the model, without PGO and without regard to its size.
+cmixc: src/compressor.cpp src/preprocess/preprocessor.cpp src/preprocess/dictionary.cpp $(wildcard src/readalike_prepr/*.h) src/preprocess/preprocessor.h src/preprocess/dictionary.h
+	$(CC) -m64 -O2 -std=c++17 -w -DFX2_COMPRESSOR -DFX2_NO_MODEL src/compressor.cpp src/preprocess/preprocessor.cpp src/preprocess/dictionary.cpp -o cmixc
 
 remap: src/readalike_prepr/article_remap.cpp
 	$(CC) src/readalike_prepr/article_remap.cpp -o remap

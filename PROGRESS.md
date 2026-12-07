@@ -70,11 +70,11 @@ Proxy inputs (prefixes of enwik9, not committed):
    and enwik_2m side by side. Because two jobs share the machine, wall-clock
    columns are only comparable between rows that ran under the same load;
    speed claims are made only from dedicated back-to-back runs.
-4. **`ORDER_STORE=1`** (bench default) embeds the article order uncompressed
-   in the *compressor*. It never reaches the archive, so `total_bytes` is
-   unaffected, and it saves ~3.5 minutes per build and per compression run.
-   `ORDER_STORE=0 ./build_and_construct_comp.sh` gives the exact submission
-   layout.
+4. **`ORDER_STORE=1`** (iterations 0-8 only) embedded the article order
+   uncompressed in the *compressor*. It never reached the archive, so
+   `total_bytes` was unaffected, and it saved ~3.5 minutes per build and per
+   compression run. Since iteration 9 the compressor always carries the
+   article order and the dictionary as they are, and the option is gone.
 5. **enwik8 was not needed**: the proxies are prefixes of enwik9, which is
    what the transformer was trained on and what `-e` expects. Nothing from
    the download is kept on disk outside `data/`.
@@ -133,3 +133,4 @@ that enwik9 reaches after 25M bits.
 | 6 | KEEP | final probability = average of the SSE stage's input and its output, instead of the output alone. The SSE stage (15-bit probabilities, 7 interpolation buckets) loses near 0 and 1 what it gains in the middle | 3,222,451 (-6: payload **-45**, stub +39) | 3,349,151 (-61: payload **-100**, stub +39) | payload -0.036% / -0.040%. Projected enwik9: 39 - 100 x 384 = **-38.4 KB**. Simulator predicted -44 / -99. (The first enwik6 run of this iteration lost its decompression to an OOM kill caused by an unrelated third process I started; rerun clean.) |
 | 7 | KEEP (projected) | three final mixers instead of one, their outputs averaged in the logit domain: the original (one weight set), one whose weight set is selected by how certain the transformer is about the bit (16 levels of its logit), one selected by the previous byte. The two new ones are trained from the first bit but only join the average after 300,000 bits, when their weight sets have warmed up | 3,222,969 (+518: payload **-82**, stub +600) | 3,349,588 (+437: payload **-163**, stub +600) | payload -0.065% / -0.064%; the gain is spread evenly over the stream (second half of enwik_2m alone: -0.07% in the simulator). Projected enwik9: 600 - 163 x 384 = **-62.0 KB**. Simulator predicted -86 / -159 |
 | 8 | KEEP (projected) | the ppmd's bit probability goes to the three final mixers directly as well (26 inputs instead of 25). It is the strongest model after the transformer and the only other one that predicts whole bytes; until now it reached the final mix only through the 23 first-layer mixers | 3,222,975 (+6: payload **-44**, stub +50) | 3,349,578 (**-10**: payload **-60**, stub +50) | payload -0.035% / -0.024%. Projected enwik9: 50 - 60 x 384 = **-23.0 KB**. Simulator predicted -61 on enwik_2m; passing further first-layer inputs on directly (the next six by gradient) gained only 6 more bytes and was not pursued |
+| 9 | KEEP | lean decompressor. The program was one binary for both directions, and that binary is the head of the archive. Now the archive's binary only decompresses, decodes the embedded dictionary, and codes an already preprocessed stream (`-m`); everything else `cmix -e` does (splitting, article reordering, phda9 and dictionary transforms forward, building the archive) is a separate model-free front end, `src/compressor.cpp`, which runs the archive's binary for the modelling stage, so the bits are still coded by the machine code that decodes them (the model is built with `-ffp-model=fast` + PGO + LTO, so a second build would not be bit-identical). Also out of the binary: the developer options and their help (`make DEV=1` keeps them), `assert`s, the ELF section table. Header 16 -> 12 bytes. Packed binary 152,412 -> 137,612 | 3,208,171 (**-14,804**) | 3,334,774 (**-14,804**) | payload identical (125,978 / 252,581). `./cmix -e` / `./archive9` are used exactly as before. On the full enwik9 the new front end's `.ready4cmix` has the reference sha1 `d55ba153...`. Compression is ~75 s faster on the proxies only because the compressor no longer decodes its own dictionary with the model |

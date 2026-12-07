@@ -4,7 +4,13 @@
 #include <stdio.h>
 #include <string>
 
+// FX2_NO_MODEL: the compressor front end (src/compressor.cpp) uses the
+// transforms without linking the model.
+#ifdef FX2_NO_MODEL
+class Predictor;
+#else
 #include "../predictor.h"
+#endif
 
 namespace preprocessor {
 

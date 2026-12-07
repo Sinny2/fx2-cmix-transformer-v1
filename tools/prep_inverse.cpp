@@ -3,7 +3,7 @@
 // after RunDecompression) on a file named .input_decomp in the current
 // directory and writes enwik9_uncompressed.
 //
-// Together with `cmix -e <input> out --bytes-only --save-ppmd-bytes <f>`, which
+// Together with `cmix -E <input> stream` (or tools/prep_forward), which
 // leaves the compressor's preprocessed stream in .ready4cmix, this checks that
 // the article split / reorder / phda9 steps are lossless on the full enwik9
 // without the ~50 hour model run:

@@ -28,7 +28,9 @@
 #include <algorithm>
 #include <unordered_map>
 #include <memory>
+#ifndef NDEBUG
 #define NDEBUG  // remove for debugging (turns on Array bound checks)
+#endif
 #include <assert.h>
 
 // AVX2

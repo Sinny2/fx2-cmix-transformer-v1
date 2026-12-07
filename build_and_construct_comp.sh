@@ -29,8 +29,13 @@ mkdir -p pgo_data
 CFLAGS_DEFINES="-DSEED=$SEED -DUPDATE_LIMIT=$UPDATE_LIMIT"
 make CFLAGS_DEFINES="$CFLAGS_DEFINES" prof_gen -j 
 
-./cmix -c ./prof_input/input ./prof_comp > ./prof_output
-rm ./prof_comp ./prof_output 
+# The compressor front end (preprocessing only, no model; see
+# src/compressor.cpp). The decompressor binary built below only codes
+# streams that are already preprocessed (-m).
+make cmixc
+./cmixc -p ./prof_input/input ./prof_pre
+./cmix -m ./prof_pre ./prof_comp > ./prof_output
+rm ./prof_pre ./prof_comp ./prof_output 
 llvm-profdata-17 merge -output=default.profdata ./pgo_data/*
 mv default.profdata pgo_data/
 
@@ -97,6 +102,9 @@ check_no_recip_estimate ./cmix
 # Every byte of the packed binary is part of the archive. --ultra-brute tries
 # all of UPX's methods and filters; LZMA wins and is ~30KB smaller than the
 # default NRV at -9. Unpacking it at start-up takes a few milliseconds.
+# The section table, .comment and the section names are only read by tools
+# (the two checks above among them), not by the loader.
+llvm-objcopy-17 --strip-sections cmix
 upx-ucl --ultra-brute cmix
 upx-ucl -t cmix
 
@@ -109,28 +117,25 @@ cp ./cmix $DIR/cmix_orig
 # exit
 # building a selfextracting binary 
 pushd $DIR
-# creating a compressed version of dictionary
-./cmix_orig -c $ROOT/dictionary/english.dic ./comp_dict
-# creating a compressed verions of a file with new order
-# The article order is only part of the compressor (run/cmix), never of the
-# archive it produces, so its size does not count towards the result. With
-# ORDER_STORE=1 it is stored instead of compressed: the compressor is ~0.9MB
-# bigger, but building it and every `cmix -e` run are ~3.5 minutes faster
-# each. bench.sh uses this; the archive is byte-identical either way.
-if [ "${ORDER_STORE:-0}" = "1" ]; then
-  ./cmix_orig -s $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
-else
-  ./cmix_orig -c $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
-fi
+# creating a compressed version of dictionary: preprocessed by the front
+# end, coded by the decompressor binary (which decodes it again at the start
+# of every decompression)
+$ROOT/cmixc -p $ROOT/dictionary/english.dic ./dict.pre
+./cmix_orig -m ./dict.pre ./comp_dict
+rm ./dict.pre
 # the transformer weights are already losslessly compressed (FX2TFWC3, made by
 # pysrc/weights_compress.py from the export of models/6m-q4-fp32.tch; see
 # cpp_infer/COMPRESSION.md) and are loaded directly in that format, so they
 # are appended as-is. The -m8 file has the float32 side tensors rounded to 8
 # mantissa bits (round3 in the same script), which is 53KB smaller.
 cp $ROOT/models/6m-q4-fp32-m8.tfwc3 ./comp_tfweights
-# creating a header with size of the above files
-./cmix_orig -h $(wc -c ./comp_dict | awk '{print $1}') $(wc -c ./comp_order | awk '{print $1}') 0 $(wc -c ./comp_tfweights | awk '{print $1}')
-
-# merging the above files and setting permissions for the final executable file
-cat ./cmix_orig ./comp_dict ./comp_order ./comp_tfweights header.dat > ./cmix
+# The compressor image: the front end, followed by everything it needs to
+# build an archive -- the decompressor binary (which it also runs for the
+# modelling stage), the coded dictionary, and, as they are, the dictionary,
+# the article order and the weights -- and a trailer with their sizes. Only
+# the decompressor binary, the coded dictionary and the weights reach the
+# archive.
+ORDER=$ROOT/src/readalike_prepr/data/new_article_order
+$ROOT/cmixc -t ./cmix_orig ./comp_dict $ROOT/dictionary/english.dic $ORDER ./comp_tfweights ./trailer.dat
+cat $ROOT/cmixc ./cmix_orig ./comp_dict $ROOT/dictionary/english.dic $ORDER ./comp_tfweights ./trailer.dat > ./cmix
 chmod +x ./cmix

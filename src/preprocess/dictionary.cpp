@@ -58,7 +58,9 @@ Dictionary::Dictionary(FILE* dictionary, bool encode, bool decode) {
         bytes += (0xD0 + (((line_count-kBoundary2) / 80) % 32)) << 8;
         bytes += (0x80 + ((line_count-kBoundary2) % 80)) << 16;
       }
+#ifdef FX2_COMPRESSOR  // the decompressor never encodes
       if (encode) byte_map_[line] = bytes;
+#endif
       if (decode) reverse_map_[bytes] = line;
       ++line_count;
       line.clear();

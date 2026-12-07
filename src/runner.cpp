@@ -36,8 +36,12 @@ namespace {
 int Help() {
   printf("fx2-cmix\n");
   printf("Compress:\n");
-  printf("    to compress enwik9: cmix -e enwik9 [output]\n");
-  printf("    to create a header for hutter prize: cmix -h comp_dict_size comp_new_order_size decomp_input_size tf_weights_size\n");
+  printf("    (developer build of the model binary; enwik9 is compressed with the\n");
+  printf("    compressor front end, `cmix -e enwik9 [output]`, see src/compressor.cpp)\n");
+  printf("    a preprocessed stream: cmix -m [dictionary] [input] [output]\n");
+  printf("                        with a dictionary this is the modelling stage of -e\n");
+  printf("                        (input from `cmix -E enwik9 [stream]`, weights in\n");
+  printf("                        ./.tfweights) and takes the options listed for -e\n");
   printf("    with dictionary:    cmix -c [dictionary] [input] [output]\n");
   printf("    without dictionary: cmix -c [input] [output]\n");
   printf("    no preprocessing:   cmix -n [input] [output]\n");
@@ -47,6 +51,7 @@ int Help() {
   printf("    with dictionary:    cmix -d [dictionary] [input] [output]\n");
   printf("    without dictionary: cmix -d [input] [output]\n");
   printf("    to decompress enwik9: cmix (no arguments)\n");
+  if (!kDevOptions) return -1;
   printf("Optional flags (compression modes -c, -n, -e, and argument-less\n");
   printf("enwik9 decompression, which must be given the same model-affecting\n");
   printf("flags as the -e run that produced the archive):\n");
@@ -149,6 +154,7 @@ void RequireReadableFile(const char* what, const std::string& path) {
 // positional arguments can be handled afterwards.
 ExtractionOptions ParseExtractionOptions(int* argc, char** argv) {
   ExtractionOptions options;
+  if (!kDevOptions) return options;
   int out = 1;
   for (int i = 1; i < *argc; ++i) {
     std::string arg = argv[i];
@@ -200,6 +206,7 @@ ExtractionOptions ParseExtractionOptions(int* argc, char** argv) {
 // since the decompressor's models must match the compressor's); the ones that
 // dump or replace the compressor's input have no counterpart there.
 void ValidateExtractionOptions(const ExtractionOptions& options, char mode) {
+  if (!kDevOptions) return;
   bool enwik9_decompression = mode == 0;
   // The options that name an existing file (the --save-* ones name files to be
   // created, so they are not checked here).
@@ -771,41 +778,55 @@ bool Store(const std::string& input_path, const std::string& temp_path,
 // transformer loaded from that file (enwik9-specialized compression); with
 // --load-transformer-probs the transformer is not run and its output
 // distributions are read from that file instead.
-bool RunCompression(bool enable_preprocess, const std::string& input_path,
+//
+// preprocess is 0 (the input is coded as it is), 1 (it is preprocessed into
+// temp_path first; developer build only) or kInputIsPreprocessed: the input
+// already is the preprocessed stream, written by the compressor front end
+// (src/compressor.cpp), and is coded -- and pretrained for -- exactly as if
+// this function had preprocessed it itself.
+const int kInputIsPreprocessed = 2;
+bool RunCompression(int preprocess, const std::string& input_path,
     const std::string& temp_path, const std::string& output_path,
     FILE* dictionary, unsigned long long* input_bytes,
     unsigned long long* output_bytes, const ExtractionOptions& extraction,
     const std::string& transformer_weights = "") {
-  FILE* data_in = fopen(input_path.c_str(), "rb");
-  if (!data_in) Fail("cannot open input file %s", input_path.c_str());
-  FILE* temp_out = fopen(temp_path.c_str(), "wb");
-  if (!temp_out) {
-    Fail("cannot open temporary file %s for writing", temp_path.c_str());
+  const std::string& stream_path =
+      preprocess == kInputIsPreprocessed ? input_path : temp_path;
+#ifdef FX2_DEV_OPTIONS
+  if (preprocess != kInputIsPreprocessed) {
+    FILE* data_in = fopen(input_path.c_str(), "rb");
+    if (!data_in) Fail("cannot open input file %s", input_path.c_str());
+    FILE* temp_out = fopen(temp_path.c_str(), "wb");
+    if (!temp_out) {
+      Fail("cannot open temporary file %s for writing", temp_path.c_str());
+    }
+
+    fseek(data_in, 0L, SEEK_END);
+    *input_bytes = ftell(data_in);
+    fseek(data_in, 0L, SEEK_SET);
+
+    if (preprocess) {
+      fprintf(stderr, "\rpreprocessing...");
+      fflush(stderr);
+      preprocessor::Encode(data_in, temp_out, *input_bytes, temp_path,
+          dictionary);
+    } else {
+      preprocessor::NoPreprocess(data_in, temp_out, *input_bytes);
+    }
+    fclose(data_in);
+    fclose(temp_out);
   }
+#endif
 
-  fseek(data_in, 0L, SEEK_END);
-  *input_bytes = ftell(data_in);
-  fseek(data_in, 0L, SEEK_SET);
-
-  if (enable_preprocess) {
-    fprintf(stderr, "\rpreprocessing...");
-    fflush(stderr);
-    preprocessor::Encode(data_in, temp_out, *input_bytes, temp_path,
-        dictionary);
-  } else {
-    preprocessor::NoPreprocess(data_in, temp_out, *input_bytes);
-  }
-  fclose(data_in);
-  fclose(temp_out);
-
-  std::ifstream temp_in(temp_path, std::ios::in | std::ios::binary);
+  std::ifstream temp_in(stream_path, std::ios::in | std::ios::binary);
   if (!temp_in.is_open()) {
-    Fail("cannot open temporary file %s", temp_path.c_str());
+    Fail("cannot open %s", stream_path.c_str());
   }
 
   temp_in.seekg(0, std::ios::end);
   unsigned long long temp_bytes = temp_in.tellg();
   temp_in.seekg(0, std::ios::beg);
+  if (preprocess == kInputIsPreprocessed) *input_bytes = temp_bytes;
 
   std::vector<bool> vocab(256, false);
   if (temp_bytes < kMinVocabFileSize) {
@@ -822,16 +843,16 @@ bool RunCompression(bool enable_preprocess, const std::string& input_path,
     }
   }
 
-  if (!extraction.save_ppmd_bytes.empty()) {
-    SavePpmdBytes(temp_path, temp_bytes, vocab, extraction.save_ppmd_bytes);
+  if (kDevOptions && !extraction.save_ppmd_bytes.empty()) {
+    SavePpmdBytes(stream_path, temp_bytes, vocab, extraction.save_ppmd_bytes);
   }
-  if (!extraction.save_article_boundaries.empty()) {
-    SaveArticleBoundaries(temp_path, temp_bytes, dictionary, vocab,
+  if (kDevOptions && !extraction.save_article_boundaries.empty()) {
+    SaveArticleBoundaries(stream_path, temp_bytes, dictionary, vocab,
         extraction.save_article_boundaries);
   }
-  if (extraction.bytes_only) {
+  if (kDevOptions && extraction.bytes_only) {
     temp_in.close();
-    remove(temp_path.c_str());
+    if (preprocess != kInputIsPreprocessed) remove(temp_path.c_str());
     *output_bytes = 0;
     return true;
   }
@@ -851,7 +872,7 @@ bool RunCompression(bool enable_preprocess, const std::string& input_path,
   predictor_options.transformer_weights = transformer_weights;
   predictor_options.save_transformer_probs = extraction.save_transformer_probs;
   Predictor p(vocab, predictor_options);
-  if (enable_preprocess && !extraction.ppmd_only && !extraction.transformer_only) {
+  if (preprocess && !extraction.ppmd_only && !extraction.transformer_only) {
     // Pretraining only affects the models --ppmd-only and --transformer-only
     // skip; neither the ppmd nor the transformer is pretrained, so their
     // output is unchanged by skipping this.
@@ -860,7 +881,7 @@ bool RunCompression(bool enable_preprocess, const std::string& input_path,
   Compress(temp_bytes, &temp_in, &data_out, output_bytes, &p);
   temp_in.close();
   data_out.close();
-  remove(temp_path.c_str());
+  if (preprocess != kInputIsPreprocessed) remove(temp_path.c_str());
   return true;
 }
 
@@ -893,7 +914,7 @@ bool RunDecompression(const std::string& input_path,
         input_path.c_str());
   }
 
-  if (*output_bytes == 0) {  // undo store
+  if (kDevOptions && *output_bytes == 0) {  // undo store
     data_in.close();
     FILE* in = fopen(input_path.c_str(), "rb");
     if (!in) return false;
@@ -945,35 +966,35 @@ bool RunDecompression(const std::string& input_path,
   return true;
 }
 
+#ifdef FX2_DEV_OPTIONS
 int main(int argc, char** argv) {
   ExtractionOptions extraction = ParseExtractionOptions(&argc, argv);
 
   char mode = 0;
   if (argc > 1) {
     if (strlen(argv[1]) != 2 || argv[1][0] != '-' ||
-        strchr("cdehnsx", argv[1][1]) == NULL) {
-      UsageError("unknown mode '%s' (expected -c, -d, -e, -h, -n, -s or -x)",
+        strchr("cdmnsx", argv[1][1]) == NULL) {
+      UsageError("unknown mode '%s' (expected -c, -d, -m, -n, -s or -x)",
           argv[1]);
     }
     mode = argv[1][1];
-    if (mode == 'h') {
-      if (argc != 6) {
-        UsageError("-h requires exactly four arguments: comp_dict_size "
-            "comp_new_order_size decomp_input_size tf_weights_size");
-      }
-    } else if (mode == 'c' || mode == 'd' || mode == 's') {
+    if (mode == 'c' || mode == 'd' || mode == 's' || mode == 'm') {
       if (argc != 4 && argc != 5) {
         UsageError("-%c requires two or three arguments: [dictionary] "
             "[input] [output]", mode);
       }
-    } else {  // -e, -n, -x
+    } else {  // -n, -x
       if (argc != 4) {
         UsageError("-%c requires exactly two arguments: [input] [output]",
             mode);
       }
     }
   }
-  ValidateExtractionOptions(extraction, mode);
+  // -m with a dictionary is the modelling stage of -e (the transformer runs,
+  // with the weights the front end left in ./.tfweights) and is validated
+  // as such.
+  ValidateExtractionOptions(extraction,
+      mode == 'm' && argc == 5 ? 'e' : mode);
 
   srand(SEED);
 
@@ -985,7 +1006,7 @@ int main(int argc, char** argv) {
   FILE* dictionary = NULL;
 
 
-  if (mode != 0 && mode != 'h')  {
+  if (mode != 0)  {
     if (mode == 'n') enable_preprocess = false;
     input_path = argv[2];
     output_path = argv[3];
@@ -1051,73 +1072,14 @@ int main(int argc, char** argv) {
         extraction.transformer)) {
       return Help();
     }
-  } else if (mode == 'e') {
-    // Compress enwik9
-    input_path = argv[2];
-    output_path = argv[3]; //name of a compressor output
-
-    // unpack a) cmix dictionary, b) new order of articles, c) actual cmix binary
-    selfextract_comp();
-
-    // Preparing enwik9 for reordering
-    split4Comp(input_path.c_str());
-
-    // change the order of articles in the input
-    reorder();
-
-    // apply phda9 preprocessor
-    phda9_prepr();
-
-    // merge all input parts after preprocessing
-    cat(".main_phda9prepr", ".intro", "un1");
-    cat("un1", ".coda", ".ready4cmix");
-
-    // run compression
-    input_path = ".ready4cmix";
-    dictionary = fopen(".dict", "rb");
-    if (!RunCompression(enable_preprocess, input_path, temp_path, output_path,
-        dictionary, &input_bytes, &output_bytes, extraction, ".tfweights")) {
+  } else if (mode == 'm') {
+    std::string weights = extraction.transformer;
+    if (weights.empty() && dictionary != NULL) weights = ".tfweights";
+    if (!RunCompression(kInputIsPreprocessed, input_path, temp_path,
+        output_path, dictionary, &input_bytes, &output_bytes, extraction,
+        weights)) {
       return Help();
     }
-
-    if (extraction.bytes_only || extraction.ppmd_only ||
-        extraction.transformer_only) {
-      // No real cmix archive was produced, so there is nothing to build a
-      // self-extracting decompressor from.
-      goto print_end_message;
-    }
-
-    // construct a selfextracting decompressor binary
-    // archive9 = decomp_binary(upxed) + comp_dict + tf_weights + cmix_output
-    //     + header.dat
-    cat(".decomp_bin", ".dict.comp", "dec1");
-    cat("dec1", ".tfweights", "dec1w");
-
-    // get the size of the output file
-    size_t output_size = getFileSize(output_path);
-
-    HeaderInfo header;
-    read("test.dat", header);
-    header.decomp_input_size = output_size;
-    write("header4archive.dat", header);
-
-    cat("dec1w", output_path.c_str(), "dec2");
-    cat("dec2", "header4archive.dat", "archive9");
-
-    // make the decompressor binary executable
-    char mode[] = "0777";
-    char buf[100] = "archive9";
-    int i = strtol(mode, 0, 8);
-    chmod(buf, i);
-
-  } else if (mode == 'h') {
-    HeaderInfo header;
-    header.dict_size = atoi(argv[2]);
-    header.new_article_order_size = atoi(argv[3]);
-    header.decomp_input_size = atoi(argv[4]);
-    header.tf_weights_size = atoi(argv[5]);
-    write("header.dat", header);
-    goto exit;
   }  else if (mode == 'x') {
     // run compression
     input_path = argv[2];
@@ -1142,7 +1104,91 @@ print_end_message:
       input_bytes, output_bytes,
       ((double)clock() - start) / CLOCKS_PER_SEC);
 
-exit:
   return 0;
 }
+#else
+// The binary inside the archive. It is built without FX2_DEV_OPTIONS and
+// does exactly three things:
+//
+//   ./archive9
+//       decompresses the archive it is the head of into enwik9_uncompressed;
+//   ./archive9 -d <input> <output>
+//       decodes a file that was coded without dictionary and transformer
+//       (the embedded dictionary; run as a subprocess by the line above);
+//   <binary> -m [dictionary] <input> <output>
+//       codes an already preprocessed stream: with a dictionary, pretrained
+//       on it and with the transformer weights in ./.tfweights (enwik9),
+//       without one, with neither (the dictionary itself).
+//
+// The last one is what the compressor (src/compressor.cpp, not part of the
+// archive) runs for the modelling stage after it has preprocessed the input.
+// The models' arithmetic is compiled with -ffp-model=fast, PGO and LTO, so
+// two different builds do not produce the same probabilities: the bits have
+// to be coded by the very machine code that will decode them. Everything
+// that is not the model -- splitting, article reordering, the phda9 and
+// dictionary transforms in the forward direction, building the archive --
+// is exact integer code and lives in the compressor only.
+int main(int argc, char** argv) {
+  srand(SEED);
+  clock_t start = clock();
+  ExtractionOptions extraction;
+  std::string input_path, output_path;
+  FILE* dictionary = NULL;
+  unsigned long long input_bytes = 0, output_bytes = 0;
+  char mode = argc >= 4 && argv[1][0] == '-' ? argv[1][1] : 0;
+  if (mode != 0) {
+    input_path = argv[argc - 2];
+    output_path = argv[argc - 1];
+    if (argc == 5) dictionary = fopen(argv[2], "rb");
+  }
+  std::string temp_path = output_path + ".cmix.temp";
 
+  if (argc == 1) {
+    //Decompress enwik9
+    // unpack a) header b) cmix dictionary, c) new order of articles, d) actual cmix binary
+    selfextract_decomp();
+
+    // run compression
+    std::cout << "Running cmix decompression..." << std::endl;
+    input_path = ".ready4cmix_decomp";
+    output_path = ".input_decomp" ;
+    dictionary = fopen(".dict", "rb");//_decomp
+
+    if (!RunDecompression(input_path, temp_path, output_path, dictionary,
+        &input_bytes, &output_bytes, extraction, ".tfweights")) {
+      return 1;
+    }
+    std::cout << "Cmix decompression finished" << std::endl;
+
+    split4Decomp();
+
+    // apply phda9 preprocessor
+    phda9_resto();
+
+    // change the order of articles in the input
+    sort();
+
+    // merge all input parts after preprocessing
+    cat(".intro_decomp", ".main_decomp_restored_sorted", "un1_d");
+    cat("un1_d", ".coda_decomp", "enwik9_uncompressed");
+
+  } else if (mode == 'm') {
+    RunCompression(kInputIsPreprocessed, input_path, temp_path, output_path,
+        dictionary, &input_bytes, &output_bytes, extraction,
+        dictionary != NULL ? ".tfweights" : "");
+  } else if (mode == 'd') {
+    if (!RunDecompression(input_path, temp_path, output_path, dictionary,
+        &input_bytes, &output_bytes, extraction)) {
+      return 1;
+    }
+  } else {
+    return 1;
+  }
+
+  ClearOutput();
+  printf("\r%lld bytes -> %lld bytes in %1.2f s.\n",
+      input_bytes, output_bytes,
+      ((double)clock() - start) / CLOCKS_PER_SEC);
+  return 0;
+}
+#endif
