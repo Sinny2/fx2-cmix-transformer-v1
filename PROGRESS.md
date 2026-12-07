@@ -4,15 +4,151 @@ Branch `overnight-opt`, started from `83f2603` (the 100,424,672-byte enwik9
 record). Every number below comes from `./bench.sh` (see its header for the
 exact procedure); the raw rows are in `experiments.csv`.
 
+## Final report (20 of 20 iterations done)
+
+19 changes kept, 1 reverted. Every kept change passed the sha256 round trip
+on both proxies; the last commit's archive is what the rows of iteration 20
+in `experiments.csv` measure.
+
+### Baseline vs. final
+
+| | enwik6 baseline | enwik6 final | enwik_2m baseline | enwik_2m final |
+|---|---|---|---|---|
+| `total_bytes` | 3,354,928 | **3,151,430** (-203,498) | 3,481,671 | **3,278,033** (-203,638) |
+| of which stub (binary + dictionary + weights + header) | 3,228,748 | 3,025,452 (-203,296) | 3,228,748 | 3,025,452 (-203,296) |
+| of which payload | 126,180 | 125,978 (-202, -0.160%) | 252,923 | 252,581 (-342, -0.135%) |
+| bpc of the payload | 1.00944 | 1.00782 | 1.01169 | 1.01032 |
+| compress / decompress | 363 s / 368 s | 232 s / 275 s (-36% / -25%) | 642 s / 648 s | 448 s / 508 s (-30% / -22%) |
+| peak RSS | 5.7 GB | 5.7 GB | 5.7 GB | 5.7 GB |
+
+Where the stub's 203,296 bytes went:
+
+| part | baseline | final | |
+|---|---|---|---|
+| decompressor binary, packed | 197,984 | 87,128 | -110,856 |
+| dictionary, coded | 100,096 | 99,348 | -748 |
+| transformer weights | 2,930,652 | 2,838,964 | -91,688 |
+| header | 16 | 12 | -4 |
+
+### Projection to enwik9 (record: 100,424,672 bytes)
+
+* Stub: **-203,296 bytes, exact** (the stub does not depend on the input).
+* Payload: -0.135% on enwik_2m and -0.160% on enwik6 (the mixing changes
+  of iterations 5 to 8; the other iterations left the payload alone, except
+  for +-16 bytes of noise from iteration 3). If the smaller of the two holds
+  for enwik9's ~97.2 MB payload, that is about **-131 KB**. This is a
+  projection, not a measurement: the mixers that were changed are trained
+  online and a 2 MB prefix shows only their first 0.2%. The gain of the
+  largest of the four changes was spread evenly over the stream (second half
+  of enwik_2m alone: -0.07%, see row 7), which is what one would hope to
+  see, but only a full run can confirm the total.
+* Together: about **-334 KB, i.e. ~100,090,000 bytes** (-0.33%), of which
+  203 KB are certain.
+* Run time: the time for one more megabyte of input (enwik_2m minus enwik6,
+  two jobs side by side on this 4-vCPU VM) went from 279 s to 217 s for
+  compression (-22%) and from 280 s to 233 s for decompression (-17%); the
+  fixed cost per run (2 x enwik6 - enwik_2m) went from ~85 s to ~15 s for
+  compression and ~42 s for decompression (the dictionary is decoded in
+  ~37 s instead of 82 s, and the compressor no longer decodes it at all). Multiplying the per-megabyte
+  figures by 1000 gives ~60 h and ~65 h for enwik9 against ~78 h for the
+  baseline measured the same way; the ratio is the meaningful part, the
+  absolute numbers extrapolate from the first two megabytes on a shared VM.
+  No full enwik9 run was possible inside this session.
+
+### The five changes that mattered most
+
+1. **Weights file** (iterations 2, 3, 12, 16; -91.7 KB): a better adaptive
+   bit model for the int4 weights, the 28,281 float side parameters rounded
+   to 8 mantissa bits (-53.4 KB by itself; lossy for the model only, the
+   archive stays lossless), a headerless stream in loader order, and int4
+   trees chosen by row and column magnitude.
+2. **A packer of its own for the decompressor binary** (iterations 11, 13,
+   18, 19; -33.7 KB against UPX's best LZMA mode, which iteration 1 had
+   already switched to for -29.3 KB): `tools/cmpack`, a context-mixing
+   packer whose 3.9 KB stub is the first thing in the archive. Its x86-64 instruction tracker (iteration 18) was
+   the largest single gain of the second half of the session.
+3. **A lean decompressor** (iterations 4, 9, 10; -45.1 KB and most of the
+   speed-up): no unwind tables / PIE / padding, encoder-only code out of the
+   archive's binary, the LSTM gone.
+4. **Final mixing** (iterations 5 to 8; payload -0.135%, projected -131 KB):
+   exact logit of the transformer's probability beyond 1 - 1e-4, SSE output
+   averaged with its input, three context-selected final mixers, the ppmd
+   fed to the final mixers directly.
+5. **Transparent huge pages for the model's heap** (iteration 15; -6% to
+   -13% run time for 9 bytes less): the first mixer layer was waiting on the
+   TLB, not on the cache.
+
+Smaller: dictionary-only models of the line above (iterations 17, 20; -1.2 KB).
+
+### Dead ends worth knowing about
+
+* Software prefetch of the mixers' weight sets (iteration 14, the one
+  REVERT): 0.7% slower; the misses were TLB misses.
+* More stages after the final mix: APMs on order-1/2, match state or
+  transformer confidence (all +0.08% to +0.17% on enwik6), a fourth final
+  mixer (-8 bytes at best).
+* The line-above models as inputs of the main stream: +1 / +2 bytes on
+  enwik6. They help only where lines are short and sorted.
+* A faster transformer kernel: 42% of the time is in the transformer's
+  dense int8 kernels (30% in their two hottest loops), which stream 5.8 MB
+  of weights per token out of L3; the author's `cpp_infer/MACHINE.md`
+  already measured the packed-int4 alternative and rejected it.
+* int4 weights beyond row/column magnitude: 2-D buckets, sums carried across
+  tensors, other adaptation limits, neighbour values (they are i.i.d.).
+  Float planes recoded: -370 bytes. 7 or 6 mantissa bits: the loss they cost
+  on enwik9 is about what they save.
+* In the packer: a second fast-adapting probability per context (+3% to +5%),
+  16-bit coder probabilities (-2 bytes), opcode-selected mixers, converted
+  addresses stored most significant byte first (+3.0 KB with the present
+  masks), a re-search of the context masks on top of the tracker (15 bytes).
+* Dictionary coder: learning rates x0.5 to x3 and about 45 context and
+  selector variants beyond the kept ones: all within 100 bytes.
+
+### Next steps, in order of expected value
+
+1. **One full enwik9 round trip** of the final commit (2.5 to 3 days on this
+   class of VM, 6 GB RAM, 14 GB disk for the ppmd heap). It turns the -131 KB
+   payload projection into a measurement and is the only thing between this
+   branch and a submission. Nothing in the pipeline was changed for enwik9
+   since iteration 0 showed the preprocessed stream to be byte-identical to
+   the record's.
+2. **The 27 small cmix models** (direct / indirect / match / bracket, mixer
+   inputs 432 to 458) contribute 3 bytes of 126,008 on enwik6 according to
+   `tools/mixsim drop=432:458`, the ppmd 204, the whole fxcm 311. Dropping
+   the 27 would save code and several percent of run time, but match models
+   gain with distance, so it needs a test on at least enwik8 (6 to 7 h per
+   direction), not on these proxies. The dictionary coder needs them and
+   would keep them.
+3. **Dictionary coded with the transformer**: -1.7 KB measured, but +175 s
+   per process start, which the 10-minute benchmark budget of this session
+   did not allow. Free on an enwik9 run.
+4. **Packer**: the stub is compiled C (`g++ -Oz`, 3,869 bytes); written in
+   assembly, 300 to 500 bytes less look feasible. Byte-reversed address
+   fields need a new mask search to pay off.
+5. **Mixer learning-rate schedule**: its steps (1M / 5M / 25M bits) were
+   tuned by the original authors for enwik9 and cannot be judged on 2 MB;
+   with a larger `mix.dump` (8.6 GB per MB of input) `tools/mixsim` can.
+
+Things a maintainer should know: the archive's first bytes are now the
+`cmpack` stub, which uses `memfd_create` and `execveat` (Linux 3.19+; it
+falls back to a file `./.cmix_unpacked` in the current directory otherwise) and passes `GLIBC_TUNABLES=
+glibc.malloc.hugetlb=1` to the program (glibc 2.35+; older ones ignore it,
+only the speed changes). The cmix part is compiled with fast-math and PGO as
+before, so compressor and decompressor still have to be the very same
+binary; `-mrecip=none`, the reciprocal-estimate check, the AVX2-only check
+and `mmap_to_disk = true` are untouched.
+
 ## How the score is measured here
 
 `./bench.sh run <input>` runs `./cmix -e <input> <out>` in an empty directory,
 runs the self-extracting `archive9` it produces in another empty directory and
 compares the sha256 of `enwik9_uncompressed` with the input.
 
-* `total_bytes` = size of `archive9` = decompressor binary (UPX-packed) +
-  dictionary (cmix-compressed) + transformer weights + compressed data + 16
-  header bytes. This is exactly the quantity the Hutter Prize counts.
+* `total_bytes` = size of `archive9` = decompressor binary (packed: UPX at
+  baseline, `tools/cmpack` since iteration 11) + dictionary (coded by the
+  decompressor's own model) + transformer weights + compressed data + a
+  header (16 bytes at baseline, 12 since iteration 9). This is exactly the
+  quantity the Hutter Prize counts.
 * On a 1-2 MB proxy the constant part ("stub", 3,228,748 bytes at baseline)
   is 93-96% of `total_bytes`, so each row also carries
   `[payload=<compressed data bytes> stub=<rest> tf=<transformer loss>]` and
@@ -142,5 +278,6 @@ that enwik9 reaches after 25M bits.
 | 15 | KEEP (speed) | transparent huge pages for the model's heap. The profile behind iteration 14 showed the first mixer layer waiting on memory; the cause turned out to be the TLB rather than the cache: every bit reads and writes 23 weight vectors scattered over hundreds of MB of 4 KB pages. The unpacking stub now starts the program with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` in front of its environment (glibc >= 2.35 then asks for huge pages for everything malloc hands out; older versions ignore it; a user's own `GLIBC_TUNABLES` still wins). The stub's entry sequence was rewritten in assembly so that the stub is 9 bytes smaller than before (2,830) | 3,164,833 (**-9**; 248 s / 267 s) | 3,291,436 (**-9**; 475 s / 488 s) | payload identical, peak RSS +2 to +5 MB. Against iteration 12 (same load pattern): enwik6 -9.9% / -19%, enwik_2m -6.3% / -12.9%. Dedicated side-by-side runs of the iteration-13 compressor on enwik6 with and without the variable: 261.5 / 266.7 / 250.1 s against 282.0 / 282.3 / 266.2 s (-5.5% to -7.3%); a pair that both had it: 242.9 / 251.6 s against 257.6-264.8 s for pairs without (-5.3%). Developer builds that are not packed do not get the variable; set it by hand |
 | 16 | KEEP | weights format v5 (`models/6m-q4-fp32-m8.tfwc5`): the 4-bit tree that codes an int4 weight is selected, out of 21, by the mean magnitude of the weights already decoded in the same row and in the same column (rows and columns of the matrices differ in spread; the values themselves are i.i.d.). Weights 2,841,161 -> 2,838,964 (-2,197), decoder code +136 packed. The static-entropy estimate had promised -5.3 KB; the exact evaluation with the adaptive coder showed that one adaptive tree already captured more than half of that | 3,162,772 (**-2,061**; 220 s / 264 s) | 3,289,375 (**-2,061**; 470 s / 513 s) | payload and transformer loss identical on both proxies (the loader builds the same model). Tried on top without gain: 2-D (row x column) buckets, carrying sums across tensors, adaptation limits 255/511/4095. Details in `cpp_infer/COMPRESSION.md` |
 | 17 | KEEP | dictionary-only models. The embedded dictionary (44,515 words, sorted alphabetically within topic groups; 94% of the lines are greater than the line before) is coded by the predictor without the transformer. In that mode only, the context manager now tracks the previous line and the predictor adds three indirect models keyed by the bytes above (byte at the same column and the next one, whether the line still equals the line above, the column; one of them also with the last two bytes) and puts (byte above, equal flag) and (equal flag, column) into the weight-set selectors of two first-layer mixers that used only the partial byte before. Coded dictionary 100,860 -> 99,543 (-1,317), code +305 packed. The same models as inputs of the main stream were neutral to harmful (enwik6 payload +1 / +2 bytes with two / three of them), hence dictionary-only: the main stream's model is untouched | 3,161,760 (**-1,012**; 225 s / 261 s) | 3,288,363 (**-1,012**; 459 s / 488 s) | payload and transformer loss identical on both proxies. 20 context variants were tried on the dictionary (36 s each): two-lines-above, remaining length of the word above, match length and order-2 combinations all within 100 bytes of the kept set; with six models -1,118 before code. The packer prototype had promised -11% from such contexts; the full model already had most of it through ppmd and the match models |
-| 18 | KEEP | `cmpack` learns x86-64. A fresh profile first (800 gdb samples with huge pages on: 42% of the time in the transformer's two dense int8 kernels, which are bandwidth-bound and which the author's `cpp_infer/MACHINE.md` already tuned against a packed-int4 variant; 32% in the cmix part, of which the mixer dot products are 5%): no credible 5% there, so back to bytes. The packer's contexts were masks over the last 8 bytes, blind to instruction boundaries. Now a small instruction tracker (a state machine over prefix / opcode map / ModRM / SIB / displacement / immediate, driven by a 128-byte opcode table) tells the model which field of which instruction the next byte belongs to. That state is hashed into 11 of the 15 mask contexts (which state per context: greedy search), two new contexts use it alone (opcodes of this and the two previous instructions; last three bytes of this instruction), and it selects the weight sets of three of the seven mixers. With 34 inputs the mixers want half the learning rate (-1.3 KB by itself), slower counters and smaller initial weights. Coded program 94,309 -> 84,267; stub 2,830 -> 3,888 | 3,152,776 (**-8,984**; 241 s / 303 s) | 3,279,379 (**-8,984**; 481 s / 507 s) | payload and transformer loss identical. Unpacking takes 2.7 s per process start instead of 2.1 s. The timings were taken while packer experiments used the other cores. Tried without gain: opcode-selected mixers, an eighth mixer (-108 at best), storing the converted addresses most significant byte first (+3.0 KB with the present masks), tracker state in the APM (-59) |
+| 18 | KEEP | `cmpack` learns x86-64. A fresh profile first (800 gdb samples with huge pages on: 42% of the time in the transformer's dense int8 kernels, 30% in their two hottest loops, which stream the weights out of L3 and which the author's `cpp_infer/MACHINE.md` already tuned against a packed-int4 variant; 32% in the cmix part, of which the mixer dot products are 5%): no credible 5% there, so back to bytes. The packer's contexts were masks over the last 8 bytes, blind to instruction boundaries. Now a small instruction tracker (a state machine over prefix / opcode map / ModRM / SIB / displacement / immediate, driven by a 128-byte opcode table) tells the model which field of which instruction the next byte belongs to. That state is hashed into 11 of the 15 mask contexts (which state per context: greedy search), two new contexts use it alone (opcodes of this and the two previous instructions; last three bytes of this instruction), and it selects the weight sets of three of the seven mixers. With 34 inputs the mixers want half the learning rate (-1.3 KB by itself), slower counters and smaller initial weights. Coded program 94,309 -> 84,267; stub 2,830 -> 3,888 | 3,152,776 (**-8,984**; 241 s / 303 s) | 3,279,379 (**-8,984**; 481 s / 507 s) | payload and transformer loss identical. Unpacking takes 2.7 s per process start instead of 2.1 s. The timings were taken while packer experiments used the other cores. Tried without gain: opcode-selected mixers, an eighth mixer (-108 at best), storing the converted addresses most significant byte first (+3.0 KB with the present masks), tracker state in the APM (-59) |
 | 19 | KEEP | `cmpack`: the instruction tracker also drives the address transform. Before the binary is modelled, relative 32-bit displacements are made absolute so that repeated targets look alike; until now a heuristic found them (e8/e9, 0f 8x, and ModRM `xx000101` after 13 common opcodes). The tracker knows exactly where the rel32 of call/jmp/jcc and every rip-relative displacement is, including those of the many AVX instructions that load constants, and it takes the same path through the converted program as through the original because it only counts displacement and immediate bytes. Coded program 84,267 -> 83,096; the stub got 19 bytes smaller (3,869) because the opcode list is gone | 3,151,586 (**-1,190**; 231 s / 272 s) | 3,278,189 (**-1,190**; 484 s / 506 s) | payload identical. A greedy re-search of the 15 context masks and their modes on top (32 candidate masks per slot) had found 15 bytes after 6 slots and was stopped; an eighth mixer (-102) and tracker state in the APM (-62) are not worth their code |
+| 20 | KEEP | dictionary-only mixer selectors, second round. Four more of the 23 first-layer mixers have their weight sets selected by the line above when the dictionary is coded: two by the next byte of the line above (they both used the last byte, at two learning rates), one by the two bytes above with the equal flag, one by the current byte with the equal flag and the column (these two used character classes of the last bytes, which say little in a list of lower-case words). `UpdateLines()` now runs after the other per-byte updates so that it can overwrite their selectors. Coded dictionary 99,543 -> 99,348 (-195), code +39 packed | 3,151,430 (**-156**; 232 s / 275 s) | 3,278,033 (**-156**; 448 s / 508 s) | payload and transformer loss identical; the main stream's model is untouched. 20 further variants (other selector formulas for these and three more mixers, learning rates x0.5 to x3 for either mixer layer) were within 60 bytes: the dictionary is at 1.93 bits per character and this vein is exhausted |

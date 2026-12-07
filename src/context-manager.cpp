@@ -71,8 +71,9 @@ void ContextManager::UpdateHistory() {
 }
 
 void ContextManager::UpdateLines() {
-  // Called after UpdateHistory() and before UpdateRecentBytes(): history_pos_
-  // is the position after the new byte c, recent_bytes_[0] the byte before c.
+  // Called after the other per-byte updates, whose mixer selectors it
+  // replaces: history_pos_ is the position after the new byte c and
+  // recent_bytes_[1] the byte before c.
   const unsigned long long c = bit_context_;
   if (c == '\n') {
     above_start_ = line_start_;
@@ -96,10 +97,15 @@ void ContextManager::UpdateLines() {
       col7 = column_ < 7 ? column_ : 7, col15 = column_ < 15 ? column_ : 15;
   above_[0] = above2 << 4 | m << 3 | col7;
   above_[1] = a[0] << 5 | m << 4 | col15;
-  above_[2] = (((above2 << 8 | c) << 8 | recent_bytes_[0]) << 1 | m) *
+  above_[2] = (((above2 << 8 | c) << 8 | recent_bytes_[1]) << 1 | m) *
       0x9E3779B97F4A7C15ULL >> 24;
+  // Mixer selectors. The ones replaced here are functions of the classes of
+  // the last few characters, which say little in a list of lower-case words.
+  mx10cxt = mx11cxt = a[1];
   mx12cxt = a[0] << 1 | m;
   mx13cxt = m << 4 | col15;
+  mx7 = ((a[0] & 31) << 5 | (a[1] & 31)) << 1 | m;
+  mx18 = (c & 31) << 5 | m << 4 | col15;
 }
 
 void ContextManager::UpdateWords() {
@@ -212,9 +218,9 @@ void ContextManager::UpdateContexts(int bit) {
     }
 
     UpdateHistory();
-    if (lines_) UpdateLines();
     UpdateWords();
     UpdateRecentBytes();
+    if (lines_) UpdateLines();
     UpdateWRTContext();
 
     for (auto& context : context_hash_contexts_) {

@@ -91,7 +91,7 @@ struct ContextManager {
   // the current line has been equal to the previous one so far. Only
   // maintained when lines_ is set, which the predictor does when it runs
   // without the transformer, i.e. for the embedded dictionary; it also puts
-  // them into the selectors of two mixers then (mx12, mx13).
+  // them into the selectors of six mixers then (mx7, mx10 to mx13, mx18).
   bool lines_ = false;
   unsigned long long line_start_ = 0, above_start_ = 0, above_len_ = 0,
       column_ = 0, above_match_ = 1, above_byte_ = 0, above_[3] = {0, 0, 0};
