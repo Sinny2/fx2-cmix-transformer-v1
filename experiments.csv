@@ -27,3 +27,4 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 12,KEEP,enwik_2m,3291831,1.01032,507.41,560.31,5709,[payload=252581 stub=3039250 tf=1.250846] weights embedded as a headerless stream in loader order (no names; shapes; magic or config tensors); named-tensor loaders out of the binary
 13,KEEP,enwik6,3164842,1.00782,282.37,334.03,5691,[payload=125978 stub=3038864 tf=1.272492] unpacking stub compiled with g++ -Oz instead of clang -Oz (2839 instead of 3225 bytes)
 13,KEEP,enwik_2m,3291445,1.01032,564.06,555.87,5709,[payload=252581 stub=3038864 tf=1.250846] unpacking stub compiled with g++ -Oz instead of clang -Oz (2839 instead of 3225 bytes)
+14,REVERT,enwik6,3164974,1.00782,259.29,,5691,[payload=125978 stub=3038996] prefetch of the first-layer mixers' weight sets at the start of Predict: no speedup (259.3 s / 264.8 s against 257.6 s / 262.8 s for iteration 13 run side by side; compression only; decompression not run)

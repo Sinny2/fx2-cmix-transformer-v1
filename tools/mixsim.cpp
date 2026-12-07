@@ -97,6 +97,13 @@ struct Options {
                             // probability clamped to [eps, 1-eps], instead of
                             // the table logit clamped at 1e-4
   float st_max = 0;         // >0: clamp of stretched values (default ~12.2)
+  int apm = 0;              // bitmask of adaptive probability maps applied
+                            // to the final probability and averaged with
+                            // it: 1 ctx c0, 2 ctx c0+c1, 4 ctx transformer
+                            // confidence+bpos, 8 ctx c1 (see Apm)
+  float apm_rate = 0.02f;
+  float apm_w = 1;          // weight of each map's output against 1 for
+                            // the probability itself
   std::vector<int> drop;    // first-layer inputs replaced by 0, as pairs
                             // first:last (drop=432:458), to see what a
                             // model contributes
@@ -191,6 +198,35 @@ unsigned int L1Context(int mode, float tf_st, unsigned int c0, unsigned int c1,
   return 0;
 }
 
+// An adaptive probability map as in lpaq: per context, 33 probabilities at
+// stretch(p) = -8, -7.5, ..., 8, interpolated; the two neighbours of the
+// input move towards the coded bit.
+struct Apm {
+  std::vector<float> t;
+  size_t idx = 0;
+  float w = 0, rate = 0.02f;
+  void Init(size_t contexts, float r) {
+    rate = r;
+    t.resize(contexts * 33);
+    for (size_t i = 0; i < t.size(); ++i) t[i] = Logistic(((int)(i % 33) - 16) * 0.5f);
+  }
+  float Predict(float p, size_t ctx) {
+    float pc = p < 1e-6f ? 1e-6f : p > 1 - 1e-6f ? 1 - 1e-6f : p;
+    float s = SlowLogit(pc);
+    if (s > 7.999f) s = 7.999f;
+    if (s < -7.999f) s = -7.999f;
+    float pos = (s + 8) * 2;
+    int lo = (int)pos;
+    w = pos - lo;
+    idx = ctx * 33 + lo;
+    return t[idx] * (1 - w) + t[idx + 1] * w;
+  }
+  void Update(int bit) {
+    t[idx] += (bit - t[idx]) * rate * (1 - w);
+    t[idx + 1] += (bit - t[idx + 1]) * rate * w;
+  }
+};
+
 struct Result {
   std::string name;
   double total = 0, tf_only = 0, mismatch = 0;
@@ -242,6 +278,11 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   unsigned int c1 = 0;
   int bpos = 0;
   SSE sse;
+  Apm apms[4];
+  apms[0].Init(256, o.apm_rate);
+  apms[1].Init(65536, o.apm_rate);
+  apms[2].Init(31 * 8, o.apm_rate);
+  apms[3].Init(256 * 8, o.apm_rate);
 
   // final_mode 1: a two-input mixer of the SSE output and the transformer,
   // one weight pair per bit-in-byte context.
@@ -325,6 +366,17 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       fst = fw[2 * c0] * fa + fw[2 * c0 + 1] * fb;
       p = Logistic(fst);
     }
+    if (o.apm) {
+      size_t actx[4] = {c0, c0 | (size_t)c1 << 8,
+          (size_t)L1Context(6, in[kTfIndex], c0, c1, bpos), (size_t)c1 * 8 + bpos};
+      float sum = p, wsum = 1;
+      for (int j = 0; j < 4; ++j) {
+        if (!(o.apm >> j & 1)) continue;
+        sum += o.apm_w * apms[j].Predict(p, actx[j]);
+        wsum += o.apm_w;
+      }
+      p = sum / wsum;
+    }
     if (tf_raw == 0 || tf_raw == 1) p = tf_raw;
 
     if (o.grad) {
@@ -362,6 +414,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
       gate[1] -= err * stB;
     }
     if (!o.no_sse) sse.Perceive(bit);
+    for (int j = 0; j < 4; ++j) if (o.apm >> j & 1) apms[j].Update(bit);
     if (o.final_mode == 1) {
       float err = (Logistic(fst) - bit) * o.final_lr;
       fw[2 * c0] -= err * fa;
@@ -514,6 +567,9 @@ int main(int argc, char** argv) {
       else if (k == "l1more") o.l1_more = v;
       else if (k == "gatelr") o.l1b_gate_lr = v;
       else if (k == "stmax") o.st_max = v;
+      else if (k == "apm") o.apm = v;
+      else if (k == "apmrate") o.apm_rate = v;
+      else if (k == "apmw") o.apm_w = v;
       else {
         fprintf(stderr, "unknown option %s\n", k.c_str());
         return 1;
