@@ -25,3 +25,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 11,KEEP,enwik_2m,3297795,1.01032,514.41,557.60,5709,[payload=252581 stub=3045214 tf=1.250846] decompressor binary packed with tools/cmpack (context-mixing model + 3KB memfd stub) instead of upx
 12,KEEP,enwik6,3165228,1.00782,275.62,331.26,5691,[payload=125978 stub=3039250 tf=1.272492] weights embedded as a headerless stream in loader order (no names; shapes; magic or config tensors); named-tensor loaders out of the binary
 12,KEEP,enwik_2m,3291831,1.01032,507.41,560.31,5709,[payload=252581 stub=3039250 tf=1.250846] weights embedded as a headerless stream in loader order (no names; shapes; magic or config tensors); named-tensor loaders out of the binary
+13,KEEP,enwik6,3164842,1.00782,282.37,334.03,5691,[payload=125978 stub=3038864 tf=1.272492] unpacking stub compiled with g++ -Oz instead of clang -Oz (2839 instead of 3225 bytes)
+13,KEEP,enwik_2m,3291445,1.01032,564.06,555.87,5709,[payload=252581 stub=3038864 tf=1.250846] unpacking stub compiled with g++ -Oz instead of clang -Oz (2839 instead of 3225 bytes)

@@ -142,11 +142,16 @@ cmixc: src/compressor.cpp src/preprocess/preprocessor.cpp src/preprocess/diction
 
 # The packer of the decompressor binary and its unpacking stub (see
 # tools/cmpack). The stub is freestanding integer code without writable
-# data, optimised for size and linked into a flat image.
+# data, optimised for size and linked into a flat image. It is compiled with
+# g++ where g++ knows -Oz (gcc 12 and later): for this code its -Oz output is
+# 12% smaller than clang's (2,839 against 3,225 bytes). The stub and the
+# packer run the same integer model (tools/cmpack/model.h); the build runs
+# the packed binary before it is used.
+CMPACK_STUB_CC := $(shell echo 'int x;' | g++ -Oz -x c++ -c - -o /dev/null 2>/dev/null && echo g++ || echo $(CC))
 CMPACK_STUB_FLAGS := -Oz -m64 -march=x86-64 -std=c++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pic -fno-pie -mno-sse -fomit-frame-pointer
-cmpack: tools/cmpack/cmpack.cpp tools/cmpack/stub.cpp tools/cmpack/stub.ld tools/cmpack/model.h
+cmpack: tools/cmpack/cmpack.cpp tools/cmpack/stub.cpp tools/cmpack/stub.ld tools/cmpack/model.h makefile
 	$(CC) -m64 -O2 -std=c++17 -Wall tools/cmpack/cmpack.cpp -o cmpack
-	$(CC) $(CMPACK_STUB_FLAGS) -c tools/cmpack/stub.cpp -o cmpack_stub.o
+	$(CMPACK_STUB_CC) $(CMPACK_STUB_FLAGS) -c tools/cmpack/stub.cpp -o cmpack_stub.o
 	ld -T tools/cmpack/stub.ld --oformat binary cmpack_stub.o -o cmpack_stub.bin
 	rm -f cmpack_stub.o
 
