@@ -57,7 +57,7 @@ struct WeightsFile {
 };
 
 #ifdef FX2_WEIGHTS_STREAM
-// The format the submission embeds (v4, pysrc/weights_compress.py convert4):
+// The format the submission embeds (v5, pysrc/weights_compress.py convert5):
 // nothing but the range-coded tensor payloads, in the order the loader
 // (opt/arena_build.cpp) asks for them. The loader knows the type and the
 // shape of every tensor it asks for, and the payload encoding follows from

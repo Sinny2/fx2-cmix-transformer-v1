@@ -36,11 +36,15 @@ format v3, magic FX2TFWC3: v2 with better adaptive bit models, see the
 comment above MAGIC_V3.  it is the format with named tensors that the C++
 decoder still reads (cpp_infer's own tools).
 
-format v4, no magic: what the compressor embeds.  the payloads of v3 and
-nothing else, in the order the C++ loader asks for the tensors; see the
-comment above stream_order.
+format v4, no magic: the payloads of v3 and nothing else, in the order the
+C++ loader asks for the tensors; see the comment above stream_order.
     python -m pysrc.weights_compress convert4 models/x.tfwc3 models/x.tfwc4
-(works without torch)
+
+format v5, no magic: what the compressor embeds.  v4 with a context for the
+int4 weights: how large the weights seen so far in the same row and in the
+same column of the matrix are; see the comment above int4_contexts.
+    python -m pysrc.weights_compress convert5 models/x.tfwc3 models/x.tfwc5
+(convert4 and convert5 work without torch)
 """
 
 import struct
@@ -1050,10 +1054,55 @@ def stream_order(tensors: dict[str, tuple[int, np.ndarray]]) -> list[str]:
     return names
 
 
+# --- format v5: v4 plus a context for the int4 weights -----------------------
+#
+# The quantized weights are i.i.d. to within noise as far as their neighbours
+# go (cpp_infer/COMPRESSION.md), but not all rows and columns of a matrix use
+# the 15 levels alike: a row (an output unit) or a column (an input feature)
+# whose weights are small relative to its largest one has a narrower
+# histogram.  v5 selects the int4 tree by an estimate of that spread: 16 x
+# the mean |weight| of the weights already coded in the same row plus the
+# same for the same column of the rows above, each used once at least
+# _INT4_MIN_COUNT weights contribute (the other one counts twice if only one
+# of them is usable; context 0 if neither is).  21 contexts; 5.3KB less than
+# one tree for all weights (2,777KB), by the same adaptive models.
+
+_INT4_MIN_COUNT = 16
+_INT4_CTX_LOW = 70
+_INT4_CTX_STEP = 4
+_INT4_CTX_BUCKETS = 18
+_INT4_CONTEXTS = _INT4_CTX_BUCKETS + 3
+
+
+def int4_contexts(matrix: np.ndarray) -> np.ndarray:
+    """the context (0 .. _INT4_CONTEXTS - 1) of every weight of a 2-D int8
+    matrix with values in [-7, 7], coded row by row.  Integer arithmetic
+    only: the C++ decoder (WeightsStream::get) computes the same."""
+    assert matrix.ndim == 2
+    mag = np.abs(matrix.astype(np.int64))
+    rows, cols = mag.shape
+    row_sum = np.cumsum(mag, axis=1) - mag  # weights to the left
+    col_sum = np.cumsum(mag, axis=0) - mag  # weights above
+    row_n = np.broadcast_to(np.arange(cols)[None, :], mag.shape)
+    col_n = np.broadcast_to(np.arange(rows)[:, None], mag.shape)
+    row_ok = row_n >= _INT4_MIN_COUNT
+    col_ok = col_n >= _INT4_MIN_COUNT
+    row_mean = np.where(row_ok, (16 * row_sum) // np.maximum(row_n, 1), 0)
+    col_mean = np.where(col_ok, (16 * col_sum) // np.maximum(col_n, 1), 0)
+    spread = np.where(row_ok & col_ok, row_mean + col_mean, 2 * (row_mean + col_mean))
+    bucket = np.clip(
+        (spread - _INT4_CTX_LOW) // _INT4_CTX_STEP, 0, _INT4_CTX_BUCKETS - 1
+    )
+    return np.where(row_ok | col_ok, bucket + 3, 0)
+
+
 def write_tensor_file_v4(
-    filename: str, entries: list[tuple[str, int, np.ndarray]]
+    filename: str,
+    entries: list[tuple[str, int, np.ndarray]],
+    int4_context: bool = False,
 ) -> None:
-    """`entries`: the stored tensors in stream order"""
+    """`entries`: the stored tensors in stream order.  int4_context: write
+    format v5"""
     enc = BinEncoder3()
     m = _Models3()
     for name, dtype_code, array in entries:
@@ -1062,6 +1111,11 @@ def write_tensor_file_v4(
         if dtype_code == DTYPE_INT8:
             values = data.astype(np.int32).ravel() + 7
             assert values.min() >= 0 and values.max() <= 14, name
+            if int4_context:
+                contexts = (int4_contexts(data).ravel() * 16).tolist()
+                for v, base in zip(values.tolist(), contexts):
+                    enc.encode_tree3(m.int4, base, 4, v)
+                continue
             for v in values.tolist():
                 enc.encode_tree3(m.int4, 0, 4, v)
         elif dtype_code == DTYPE_BF16_BITS:
@@ -1080,10 +1134,12 @@ def write_tensor_file_v4(
 
 
 def read_tensor_file_v4(
-    filename: str, template: list[tuple[str, int, tuple]]
+    filename: str,
+    template: list[tuple[str, int, tuple]],
+    int4_context: bool = False,
 ) -> dict[str, tuple[int, np.ndarray]]:
     """`template`: (name, dtype code, shape) of the stored tensors in stream
-    order"""
+    order.  int4_context: read format v5"""
     with open(filename, "rb") as f:
         dec = BinDecoder3(b"\0" + f.read())
     m = _Models3()
@@ -1091,7 +1147,32 @@ def read_tensor_file_v4(
     for name, dtype_code, shape in template:
         count = int(np.prod(shape)) if len(shape) else 1
         dtype = np.dtype(_DTYPE_TO_NUMPY[dtype_code])
-        if dtype_code == DTYPE_INT8:
+        if dtype_code == DTYPE_INT8 and int4_context:
+            # the decoder's own, sequential form of int4_contexts
+            rows, cols = shape
+            out = []
+            col_sum = [0] * cols
+            for r in range(rows):
+                row_sum = 0
+                col_ok = r >= _INT4_MIN_COUNT
+                for c in range(cols):
+                    row_ok = c >= _INT4_MIN_COUNT
+                    context = 0
+                    if row_ok or col_ok:
+                        row_mean = 16 * row_sum // c if row_ok else 0
+                        col_mean = 16 * col_sum[c] // r if col_ok else 0
+                        spread = row_mean + col_mean
+                        if not (row_ok and col_ok):
+                            spread *= 2
+                        bucket = (spread - _INT4_CTX_LOW) // _INT4_CTX_STEP
+                        bucket = max(0, min(_INT4_CTX_BUCKETS - 1, bucket))
+                        context = bucket + 3
+                    v = dec.decode_tree3(m.int4, context * 16, 4) - 7
+                    out.append(v)
+                    row_sum += abs(v)
+                    col_sum[c] += abs(v)
+            array = np.array(out, dtype=np.int8).reshape(shape)
+        elif dtype_code == DTYPE_INT8:
             array = np.array(
                 [dec.decode_tree3(m.int4, 0, 4) - 7 for _ in range(count)],
                 dtype=np.int8,
@@ -1113,8 +1194,9 @@ def read_tensor_file_v4(
     return tensors
 
 
-def convert_v4(source: str, target: str) -> None:
-    """FX2TFWC3 file -> v4 stream, verified by decoding it again"""
+def convert_v4(source: str, target: str, int4_context: bool = False) -> None:
+    """FX2TFWC3 file -> v4 stream (v5 with int4_context), verified by
+    decoding it again"""
     encodings: dict[str, int] = {}
     tensors = read_tensor_file_v3(source, encodings)
     by_dtype = {
@@ -1128,9 +1210,9 @@ def convert_v4(source: str, target: str) -> None:
         code, array = tensors[name]
         assert encodings[name] == by_dtype[code], name
         entries.append((name, code, array))
-    write_tensor_file_v4(target, entries)
+    write_tensor_file_v4(target, entries, int4_context)
     template = [(name, code, array.shape) for name, code, array in entries]
-    decoded = read_tensor_file_v4(target, template)
+    decoded = read_tensor_file_v4(target, template, int4_context)
     for name, code, array in entries:
         assert decoded[name][0] == code, name
         assert np.array_equal(decoded[name][1], array), name
@@ -1175,7 +1257,8 @@ def main() -> None:
 
     usage = (
         "usage: python -m pysrc.weights_compress"
-        " {compress|compress1|compress3|recompress3|convert4|decompress|verify}"
+        " {compress|compress1|compress3|recompress3|convert4|convert5|"
+        "decompress|verify}"
         " <input> <output|compressed>"
     )
     if len(sys.argv) == 5 and sys.argv[1] == "round3":
@@ -1192,7 +1275,7 @@ def main() -> None:
     command, a, b = sys.argv[1:]
     if command not in (
         "compress", "compress1", "compress3", "recompress3", "convert4",
-        "decompress", "verify",
+        "convert5", "decompress", "verify",
     ):
         sys.exit(usage)
 
@@ -1208,8 +1291,8 @@ def main() -> None:
                 else f"error: input file {path!r} is not a regular file"
             )
 
-    if command == "convert4":
-        convert_v4(a, b)
+    if command in ("convert4", "convert5"):
+        convert_v4(a, b, int4_context=command == "convert5")
         print(
             f"{a} ({os.path.getsize(a)} bytes) -> {b} "
             f"({os.path.getsize(b)} bytes), headerless stream, decoded again "

@@ -105,7 +105,7 @@ Tried and rejected for v3: contexts for the int4 weights (previous weight,
 row or column position, per-tensor models: all <= 1 KB, the weights are
 i.i.d. to within noise).
 
-## v4: a headerless stream (what the submission embeds since iteration 12)
+## v4: a headerless stream (iterations 12-15)
 
 A v3 file spends 3,085 bytes on tensor names, dtypes and shapes, 12 on a
 magic and a tensor count, and stores two config tensors. None of that is
@@ -138,6 +138,41 @@ v3 file it came from, which stays in `models/`.
 Proof that the loader builds the same model from both: the compressed
 proxies are byte-identical and the transformer's loss is unchanged to the
 last printed digit (`experiments.csv`, iteration 11 vs 12).
+
+## v5: int4 trees chosen by row and column magnitude (embedded since iteration 16)
+
+v3's search for structure in the int4 matrices (99% of the file) looked at
+the neighbouring *values* and found nothing. What does carry information is
+the *spread*: rows and columns of a matrix differ in how large their weights
+are (a row is one output unit, a column one input), and the 4-bit tree that
+codes a weight should be the one for the spread at its position.
+
+v5 is the v4 stream with 21 adaptive int4 trees instead of one. For the
+weight at (row r, column c), with the weights before it in row-major order
+already decoded:
+
+    spread = 16 * (sum of |w| over the row so far) / c           if c >= 16
+           + 16 * (sum of |w| over the column so far) / r        if r >= 16
+    (doubled if only one of the two terms is available)
+    tree   = 0                                  if r < 16 and c < 16
+           = 3 + clamp((spread - 70) / 4, 0, 17) otherwise
+
+(trees 1 and 2 are unused; the constants are in `int4_contexts()` of
+`pysrc/weights_compress.py` and in `WeightsStream::get`.) Everything else is
+v4: same adaptation limit (1023), same order, same float coding.
+
+    python -m pysrc.weights_compress convert5 models/x.tfwc3 models/x.tfwc5
+
+| | v4 | v5 |
+|---|---|---|
+| weights file | 2,841,161 | 2,838,964 (-2,197) |
+| decompressor binary, packed | 96,822 | 96,958 (+136) |
+
+What did not help on top (exact evaluation with the adaptive models, not
+entropy estimates, which overstate the gain by more than 2x because one
+adaptive tree already tracks slow drifts): separate row and column buckets
+(2-D context), carrying the row/column sums from one tensor to the next,
+other adaptation limits (255, 511, 4095), finer buckets.
 
 ## Rounding the float32 side tensors (lossy for the model, not for enwik9)
 

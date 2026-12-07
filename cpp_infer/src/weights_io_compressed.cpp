@@ -20,6 +20,10 @@
 // asks for them (WeightsStream::get in weights_io.h), and the loader says
 // what type and shape it expects. config.ints/config.kimi and the rope
 // tables are not in the stream.
+//
+// format v5 (what -DFX2_WEIGHTS_STREAM decodes now): v4 with one of 21 int4
+// trees selected for each weight by how large the weights decoded so far in
+// its row and in its column are (pysrc/weights_compress.py int4_contexts).
 
 #include "weights_io.h"
 
@@ -230,12 +234,12 @@ struct BinDecoder {
 // the adaptive model set of the stream (pysrc/weights_compress.py _Models3
 // without the name and metadata models)
 struct Models {
-  std::vector<Bit> int4;     // 4-bit tree, symbols 0..14
+  std::vector<Bit> int4;     // 21 4-bit trees, symbols 0..14
   std::vector<Bit> bf16_hi;  // byte tree
   std::vector<Bit> bf16_lo;  // hi byte -> byte tree
   std::vector<Bit> plane;    // 4 byte trees (byte position mod 4)
 
-  Models() : int4(16), bf16_hi(256), bf16_lo(256 * 256), plane(4 * 256) {}
+  Models() : int4(16 * 21), bf16_hi(256), bf16_lo(256 * 256), plane(4 * 256) {}
 };
 
 }  // namespace
@@ -276,10 +280,29 @@ const WTensor& WeightsStream::get(uint8_t dtype,
   for (uint32_t d : shape) numel *= d;
   t.numel = numel;
   if (dtype == DT_I8) {
+    // a matrix, row by row. The tree is selected by 16 x the mean |weight|
+    // so far in the row plus the same for the column, each once it covers
+    // 16 weights (int4_contexts in pysrc/weights_compress.py).
     t.data.resize(numel);
-    for (size_t k = 0; k < numel; k++)
-      t.data[k] =
-          uint8_t(int(dec.decode_tree(m.int4.data(), 4, LIMIT_INT4)) - 7);
+    const uint32_t cols = shape.begin()[1];
+    std::vector<uint32_t> col_sum(cols);
+    uint32_t row_sum = 0;
+    for (size_t k = 0; k < numel; k++) {
+      const uint32_t r = uint32_t(k / cols), c = uint32_t(k % cols);
+      if (c == 0) row_sum = 0;
+      uint32_t context = 0;
+      if (r >= 16 || c >= 16) {
+        uint32_t spread = (c >= 16 ? 16 * row_sum / c : 0) +
+                          (r >= 16 ? 16 * col_sum[c] / r : 0);
+        if (r < 16 || c < 16) spread *= 2;
+        int bucket = (int(spread) - 70) / 4;
+        context = uint32_t(bucket < 0 ? 0 : bucket > 17 ? 17 : bucket) + 3;
+      }
+      int v = int(dec.decode_tree(&m.int4[context * 16], 4, LIMIT_INT4)) - 7;
+      t.data[k] = uint8_t(v);
+      row_sum += uint32_t(v < 0 ? -v : v);
+      col_sum[c] += uint32_t(v < 0 ? -v : v);
+    }
   } else if (dtype == DT_BF16) {
     t.data.resize(numel * 2);
     for (size_t k = 0; k < numel; k++) {
