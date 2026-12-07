@@ -1,4 +1,4 @@
-// The unpacking stub of cmpack: the first ~2KB of the archive. Freestanding
+// The unpacking stub of cmpack: the first ~4KB of the archive. Freestanding
 // (no libc, no writable data), linked by stub.ld into a flat image that
 // cmpack.cpp wraps in an ELF header and follows with the coded program.
 //

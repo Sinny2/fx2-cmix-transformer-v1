@@ -100,7 +100,7 @@ check_no_recip_estimate() {
 check_no_recip_estimate ./cmix
 
 # Every byte of the packed binary is part of the archive. It is packed with
-# tools/cmpack: a ~3KB stub that decodes the binary with a small
+# tools/cmpack: a ~4KB stub that decodes the binary with a small
 # context-mixing model, writes it to a memfd and executes it. (Up to
 # iteration 10 this was `upx-ucl --ultra-brute`, whose LZMA output is ~21KB
 # bigger.) cmpack decodes its own output again before it writes it.
