@@ -437,7 +437,8 @@ void Predictor::AddMixers() {
   AddMixer(0, manager_.mx14, 0.005);
   AddMixer(0, manager_.mx15, 0.005);
 
-  input_size = mixer_0_.size() + auxiliary_size_;
+  // the first-layer mixers, the fxcm, the transformer and the ppmd
+  input_size = mixer_0_.size() + auxiliary_size_ + 1;
   layers_[1].SetNumModels(input_size);
 
   AddMixer(1,manager_.zero_context_, 0.0003);
@@ -526,6 +527,7 @@ float Predictor::Predict() {
   }
   layers_[0].SetInput(input_index++,
       byte_model_ ? byte_model_->Predict()[0] : 0.5f);
+  auto ppmd_index = input_index - 1;
 
   float byte_mixer_override = -1;
 
@@ -555,6 +557,9 @@ float Predictor::Predict() {
   }
   layers_[1].SetStretchedInput(mixer_0_.size(), layers_[0].Inputs()[fxcm_model_index]);
   layers_[1].SetStretchedInput(mixer_0_.size() + 1, layers_[0].Inputs()[byte_mixer_index]);
+  // The ppmd is the strongest model after the transformer and the only other
+  // one that predicts whole bytes; the final mixers get it directly as well.
+  layers_[1].SetStretchedInput(mixer_0_.size() + 2, layers_[0].Inputs()[ppmd_index]);
 
   float tf_confidence = fabsf(layers_[0].Inputs()[byte_mixer_index]) * 1.25f;
   tf_confidence_context_ = tf_confidence < 15 ? (int)tf_confidence : 15;
