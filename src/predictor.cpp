@@ -10,6 +10,16 @@
 #include <immintrin.h>
 #endif
 
+// The byte values below 128 of the preprocessed enwik9 stream, as a bitmap
+// (all of the values from 128 up occur).
+static const unsigned char kEnwik9Vocab[16] = {
+    0xe8, 0x16, 0x04, 0x00, 0xff, 0xff, 0xff, 0x03,
+    0x01, 0xfc, 0x0f, 0xf9, 0xfe, 0xff, 0xff, 0x07};
+
+bool InEnwik9Vocab(int byte) {
+  return byte >= 128 || (kEnwik9Vocab[byte >> 3] >> (byte & 7) & 1);
+}
+
 void Fail(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -223,14 +233,21 @@ Predictor::Predictor(const std::vector<bool>& vocab,
   }
   if (!options.transformer_weights.empty() && !ppmd_only_ &&
       !transformer_probs_reader_) {
-    if (vocab_size_ != 205) {
-      Fail("the transformer was trained on the enwik9 vocabulary of 205 "
-          "bytes, but this input has a vocabulary of %u bytes", vocab_size_);
+    for (int i = 0; i < 256; ++i) {
+      tf_index_[i] = -1;
+      if (!InEnwik9Vocab(i)) continue;
+      if (!vocab_[i]) {
+        Fail("the transformer needs the whole enwik9 vocabulary, but byte "
+            "0x%02x is not in this input's", i);
+      }
+      tf_index_[i] = tf_bytes_.size();
+      tf_bytes_.push_back(i);
     }
     transformer_.reset(new fx2::opt::TransformerOpt(
         options.transformer_weights.c_str(), fx2::opt::AttnKind::KVI8));
-    half_scratch_.resize(vocab_size_);
-    transformer_probs_.resize(vocab_size_);
+    tf_scratch_.resize(tf_bytes_.size());
+    half_scratch_.resize(tf_bytes_.size());
+    transformer_probs_.resize(tf_bytes_.size());
     print_transformer_loss_ = true;
     if (!options.save_transformer_probs.empty()) {
       transformer_probs_writer_.reset(
@@ -425,6 +442,27 @@ void Predictor::AddMixers() {
 }
 int lstmpr=0, lstmex=0;
 float byte_mixer_output=0.0f;
+
+#ifdef FX2_DUMP_MIX
+// Development only (see tools/mixsim.cpp): with -DFX2_DUMP_MIX every coded
+// bit appends a record to ./mix.dump holding everything the mixer network
+// and the SSE stage consume, so that changes to them can be evaluated
+// offline in seconds instead of by a full compression run:
+//   uint32 context of each first-layer mixer
+//   float32 first-layer inputs (stretched), float32 raw transformer bit
+//   probability, float32 final probability, uint8 coded bit
+namespace {
+FILE* mix_dump = NULL;
+void DumpWrite(const void* data, size_t size) {
+  if (mix_dump == NULL) {
+    mix_dump = fopen("mix.dump", "wb");
+    if (mix_dump == NULL) Fail("cannot open mix.dump");
+    setvbuf(mix_dump, NULL, _IOFBF, 1 << 24);
+  }
+  if (fwrite(data, 1, size, mix_dump) != size) Fail("mix.dump: write failed");
+}
+}  // namespace
+#endif
 float Predictor::Predict() {
   if (ppmd_only_ || transformer_only_) {
     float p = byte_model_->Predict()[0];
@@ -489,6 +527,14 @@ float Predictor::Predict() {
   auxiliary_average /= auxiliary_size_;
   manager_.auxiliary_context_ =auxiliary_average * 15;
 
+#ifdef FX2_DUMP_MIX
+  for (unsigned int i = 0; i < mixer_0_.size(); ++i) {
+    unsigned int context = mixer_0_[i].DumpContext();
+    DumpWrite(&context, 4);
+  }
+  DumpWrite(&layers_[0].Inputs()[0], 4 * layers_[0].Inputs().size());
+  DumpWrite(&byte_mixer_output, 4);
+#endif
   for (unsigned int i = 0; i < mixer_0_.size(); ++i) {
     float p = mixer_0_[i].Mix();
     layers_[0].SetExtraInput(i, p);
@@ -499,6 +545,9 @@ float Predictor::Predict() {
 
   float p = Sigmoid::Logistic(mixer_1_[0].Mix());
   p = sse_.Predict(p);
+#ifdef FX2_DUMP_MIX
+  DumpWrite(byte_mixer_override >= 0 ? &byte_mixer_override : &p, 4);
+#endif
   if (byte_mixer_override >= 0) {
     return byte_mixer_override;
   }
@@ -544,17 +593,19 @@ void Predictor::LoadTransformerProbs() {
 // predict — the first token of each piece — the ppmd's (float16-rounded)
 // distribution is passed downstream instead.
 void Predictor::TransformerByteUpdate() {
+  // The transformer works on its own 205 tokens (the enwik9 vocabulary);
+  // for enwik9 that is exactly the predictor's vocabulary.
+  const unsigned int n = tf_bytes_.size();
   const std::valarray<float>& p = byte_model_->BytePredict();
-  for (unsigned int i = 0; i < vocab_size_; ++i) {
-    probs_scratch_[i] = p[vocab_bytes_[i]];
+  for (unsigned int i = 0; i < n; ++i) {
+    tf_scratch_[i] = p[tf_bytes_[i]];
   }
-  FloatsToHalves(probs_scratch_.data(), half_scratch_.data(), vocab_size_);
+  FloatsToHalves(tf_scratch_.data(), half_scratch_.data(), n);
 
-  int token = byte_to_index_[manager_.bit_context_];
-  if (token < 0) {
-    Fail("transformer: byte 0x%02x is not in the vocabulary",
-        manager_.bit_context_);
-  }
+  // A byte without a token can only be part of the length header of a
+  // truncated enwik9; any token does for it.
+  int token = tf_index_[manager_.bit_context_];
+  if (token < 0) token = 0;
   memmove(separator_window_, separator_window_ + 1,
       sizeof(separator_window_) - 1);
   separator_window_[sizeof(separator_window_) - 1] = (unsigned char)token;
@@ -566,21 +617,23 @@ void Predictor::TransformerByteUpdate() {
       article_tokens_ >= kMaxArticleTokens;
   if (last_of_piece) {
     // The next token starts a fresh context; its distribution is the ppmd's.
-    HalvesToFloats(half_scratch_.data(), probs_scratch_.data(), vocab_size_);
+    HalvesToFloats(half_scratch_.data(), tf_scratch_.data(), n);
     article_tokens_ = 0;
   } else {
     if (article_tokens_ == 1) transformer_->begin_article();
     transformer_->step((uint8_t)token, half_scratch_.data(),
         transformer_probs_.data());
-    FloatsToHalves(transformer_probs_.data(), half_scratch_.data(),
-        vocab_size_);
-    HalvesToFloats(half_scratch_.data(), probs_scratch_.data(), vocab_size_);
+    FloatsToHalves(transformer_probs_.data(), half_scratch_.data(), n);
+    HalvesToFloats(half_scratch_.data(), tf_scratch_.data(), n);
   }
   if (transformer_probs_writer_) {
-    transformer_probs_writer_->WriteHalves(half_scratch_.data(), vocab_size_);
+    transformer_probs_writer_->WriteHalves(half_scratch_.data(), n);
   }
   for (unsigned int i = 0; i < vocab_size_; ++i) {
-    if (!(probs_scratch_[i] >= 1e-6f)) probs_scratch_[i] = 1e-6f;
+    int index = tf_index_[vocab_bytes_[i]];
+    float prob = index < 0 ? 0 : tf_scratch_[index];
+    if (!(prob >= 1e-6f)) prob = 1e-6f;
+    probs_scratch_[i] = prob;
   }
   // With --transformer-only there is no byte mixer: probs_scratch_ is the
   // final destination of the distribution (and what the loss is measured on).
@@ -637,6 +690,12 @@ void Predictor::Perceive(int bit) {
     }
     return;
   }
+#ifdef FX2_DUMP_MIX
+  {
+    unsigned char b = bit;
+    DumpWrite(&b, 1);
+  }
+#endif
   bracket_model_->Perceive(bit);
 
   for (unsigned int i = 0; i < direct_models_.size(); ++i) {

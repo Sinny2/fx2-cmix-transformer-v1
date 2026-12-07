@@ -42,6 +42,10 @@
 // Prints an error message to stderr and exits with a nonzero status.
 [[noreturn]] void Fail(const char* fmt, ...);
 
+// Whether `byte` occurs in the preprocessed enwik9 stream. These 205 byte
+// values, in ascending order, are the transformer's tokens.
+bool InEnwik9Vocab(int byte);
+
 struct PredictorOptions {
   // Run only the ppmd model. Predict() returns the ppmd's bit prediction and
   // no other model is constructed or updated.
@@ -176,6 +180,13 @@ class Predictor {
   // PredictorOptions::transformer_weights).
   std::unique_ptr<fx2::opt::TransformerOpt> transformer_;
   int byte_to_index_[256];
+  // The transformer's token of each byte (-1: not an enwik9 byte) and the
+  // byte of each token. For enwik9 these equal byte_to_index_ and
+  // vocab_bytes_; they differ only for an input whose vocabulary is not
+  // exactly enwik9's (a truncated enwik9, whose length header differs).
+  int tf_index_[256];
+  std::vector<int> tf_bytes_;
+  std::vector<float> tf_scratch_;        // a distribution over the tokens
   std::vector<uint16_t> half_scratch_;   // float16-rounded distributions
   std::vector<float> transformer_probs_; // the transformer's output row
   // Vocabulary indices of the last 15 processed bytes; an article ends

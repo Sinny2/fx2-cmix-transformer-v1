@@ -108,7 +108,16 @@ pushd $DIR
 # creating a compressed version of dictionary
 ./cmix_orig -c $ROOT/dictionary/english.dic ./comp_dict
 # creating a compressed verions of a file with new order
-./cmix_orig -c $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
+# The article order is only part of the compressor (run/cmix), never of the
+# archive it produces, so its size does not count towards the result. With
+# ORDER_STORE=1 it is stored instead of compressed: the compressor is ~0.9MB
+# bigger, but building it and every `cmix -e` run are ~3.5 minutes faster
+# each. bench.sh uses this; the archive is byte-identical either way.
+if [ "${ORDER_STORE:-0}" = "1" ]; then
+  ./cmix_orig -s $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
+else
+  ./cmix_orig -c $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
+fi
 # the transformer weights are already losslessly compressed (FX2TFWC2, made by
 # pysrc/weights_compress.py from the export of models/6m-q4-fp32.tch) and are
 # loaded directly in that format, so they are appended as-is

@@ -1,0 +1,279 @@
+// Development tool, not part of the submission.
+//
+// Replays the mixer network and the SSE stage of src/predictor.cpp on a dump
+// of their inputs, so that changes to them can be scored in well under a
+// minute instead of by a 10-20 minute compression run. Nothing upstream of
+// the mixers (the context models, the ppmd, the transformer) depends on the
+// mixers' output, so the replay is exact up to float rounding.
+//
+// 1. Build a compressor that writes the dump (every coded bit appends a
+//    record to ./mix.dump, see FX2_DUMP_MIX in src/predictor.cpp):
+//      make CFLAGS_DEFINES="-DSEED=923 -DUPDATE_LIMIT=3000 -DFX2_DUMP_MIX" cmix
+// 2. Run it on a preprocessed stream (the .ready4cmix that `cmix -e` or
+//    tools/prep_forward leaves behind):
+//      ./cmix -c dictionary/english.dic .ready4cmix out --transformer weights
+// 3. clang++-17 -O3 -march=native -ffast-math -std=c++17 -w -I. \
+//        tools/mixsim.cpp src/mixer/sse.cpp -o mixsim
+//    ./mixsim mix.dump [variant ...]
+//
+// With no variant it replays the code as it is and prints the coded size,
+// which must match the compressor's output size, plus the size the
+// transformer's bit probabilities alone would give. Costs are reported per
+// tenth of the stream as well: the mixers start from all-zero weights, so on
+// a 1-2MB proxy the first tenths are dominated by a warm-up that is
+// irrelevant for enwik9.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#include "../src/mixer/sse.h"
+
+namespace {
+
+const int kMixers = 23;
+const int kInputs = 461;
+const int kFxcmIndex = 431;   // last output of the fxcm model
+const int kTfIndex = 460;     // the transformer's bit probability (stretched)
+const size_t kRecord = kMixers * 4 + kInputs * 4 + 4 + 4 + 1;
+
+// Predictor::AddMixers
+const float kLearningRates[kMixers] = {
+    0.005, 0.0005, 0.005, 0.0005, 0.005, 0.001, 0.002, 0.0007, 0.0005, 0.002,
+    0.0005, 0.001, 0.001, 0.005, 0.001, 0.001, 0.005, 0.001, 0.001, 0.005,
+    0.005, 0.005, 0.005};
+
+struct Options {
+  std::string name = "baseline";
+  float lr0_scale = 1;      // first-layer learning rates
+  float lr1 = 0.0003f;      // second-layer learning rate
+  float lr1_scale = 1;
+  float tf_init = 0;        // initial second-layer weight of the transformer
+  int decay_mode = 0;       // 0: as is
+  bool no_sse = false;      // code the second layer's output directly
+  int final_mode = 0;       // see Run
+  float final_lr = 0.002f;
+  float final_w = 0.5f;
+  int skip_mixers = 0;      // bitmask of first-layer mixers to drop
+};
+
+float SlowLogit(float p) { return log(p / (1 - p)); }
+float Logistic(float p) { return 1 / (1 + exp(-p)); }
+
+struct Mixer {
+  int n_in = 0, n_extra = 0;
+  float lr = 0, p = 0;
+  unsigned long long steps = 0;
+  std::unordered_map<unsigned int, std::vector<float>> map;
+  std::vector<float> base;
+  std::vector<float>* Get(unsigned int context) {
+    auto it = map.find(context);
+    if (it != map.end()) return &it->second;
+    if (map.size() >= 10000) return &base;
+    return &map.emplace(context, std::vector<float>(n_in + n_extra, 0.0f))
+        .first->second;
+  }
+  float Mix(unsigned int context, const float* in, const float* extra) {
+    const float* w = Get(context)->data();
+    float s = 0;
+    for (int i = 0; i < n_in; ++i) s += in[i] * w[i];
+    float e = 0;
+    for (int i = 0; i < n_extra; ++i) e += extra[i] * w[n_in + i];
+    p = s + e;
+    return p;
+  }
+  void Perceive(unsigned int context, const float* in, const float* extra,
+      int bit) {
+    float decay = 0.2f;
+    if (steps < 25000000) {
+      decay = 0.3f;
+      if (steps < 5000000) {
+        decay = 0.7f;
+        if (steps < 1000000) decay = 1.0f;
+      }
+    }
+    ++steps;
+    float update = lr * (Logistic(p) - bit);
+    if (fabs(update) < 0.000000000005f && n_extra > 0) return;
+    update *= decay;
+    float* w = Get(context)->data();
+    for (int i = 0; i < n_in; ++i) w[i] -= update * in[i];
+    for (int i = 0; i < n_extra; ++i) w[n_in + i] -= update * extra[i];
+  }
+};
+
+double Cost(float p, int bit) {
+  unsigned int p16 = 1 + 65534 * p;  // Encoder::Discretize
+  double q = p16 / 65536.0;
+  return -log2(bit ? q : 1 - q);
+}
+
+struct Result {
+  std::string name;
+  double total = 0, tf_only = 0, mismatch = 0;
+  double tenth[10] = {0}, tf_tenth[10] = {0};
+};
+
+Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
+  Result r;
+  r.name = o.name;
+  const float smin = SlowLogit(0.5f / 100001), smax =
+      SlowLogit(100000.5f / 100001);
+  auto clamp = [&](float v) { return v > smax ? smax : v < smin ? smin : v; };
+
+  std::vector<Mixer> m0(kMixers);
+  for (int i = 0; i < kMixers; ++i) {
+    m0[i].n_in = kInputs;
+    m0[i].n_extra = i;
+    m0[i].lr = kLearningRates[i] * o.lr0_scale;
+    m0[i].base.assign(kInputs + i, 0.0f);
+  }
+  Mixer m1;
+  m1.n_in = kMixers + 2;
+  m1.lr = o.lr1 * o.lr1_scale;
+  m1.base.assign(m1.n_in, 0.0f);
+  (*m1.Get(0))[kMixers + 1] = o.tf_init;
+  SSE sse;
+
+  // final_mode 1: a two-input mixer of the SSE output and the transformer,
+  // one weight pair per bit-in-byte context.
+  std::vector<float> fw(256 * 2);
+  for (int i = 0; i < 256; ++i) fw[2 * i] = 1 - o.final_w, fw[2 * i + 1] = o.final_w;
+  unsigned int c0 = 1;
+
+  float extra[kMixers], in1[kMixers + 2];
+  unsigned int ctx[kMixers];
+  std::vector<float> in(kInputs);
+  for (size_t b = 0; b < n_bits; ++b) {
+    const unsigned char* rec = data + b * kRecord;
+    memcpy(ctx, rec, kMixers * 4);
+    memcpy(in.data(), rec + kMixers * 4, kInputs * 4);
+    float tf_raw, p_ref;
+    memcpy(&tf_raw, rec + kMixers * 4 + kInputs * 4, 4);
+    memcpy(&p_ref, rec + kMixers * 4 + kInputs * 4 + 4, 4);
+    int bit = rec[kRecord - 1];
+
+    for (int i = 0; i < kMixers; ++i) {
+      if (o.skip_mixers >> i & 1) {
+        extra[i] = in1[i] = 0;
+        continue;
+      }
+      float p = m0[i].Mix(ctx[i], in.data(), extra);
+      extra[i] = in1[i] = clamp(p);
+    }
+    in1[kMixers] = clamp(in[kFxcmIndex]);
+    in1[kMixers + 1] = clamp(in[kTfIndex]);
+    float st1 = m1.Mix(0, in1, nullptr);
+    float p = Logistic(st1);
+    if (!o.no_sse) p = sse.Predict(p);
+    float fst = 0, fa = 0, fb = 0;
+    if (o.final_mode == 1) {
+      float pc = p < 1e-5f ? 1e-5f : p > 1 - 1e-5f ? 1 - 1e-5f : p;
+      fa = SlowLogit(pc);
+      fb = in[kTfIndex];
+      fst = fw[2 * c0] * fa + fw[2 * c0 + 1] * fb;
+      p = Logistic(fst);
+    }
+    if (tf_raw == 0 || tf_raw == 1) p = tf_raw;
+
+    double c = Cost(p, bit);
+    r.total += c;
+    r.tenth[b * 10 / n_bits] += c;
+    r.mismatch += fabs(p - p_ref);
+    float tfp = tf_raw < 1e-5f ? 1e-5f : tf_raw > 1 - 1e-5f ? 1 - 1e-5f : tf_raw;
+    if (tf_raw == 0 || tf_raw == 1) tfp = tf_raw;
+    double ct = Cost(tfp, bit);
+    r.tf_only += ct;
+    r.tf_tenth[b * 10 / n_bits] += ct;
+
+    for (int i = 0; i < kMixers; ++i) {
+      if (o.skip_mixers >> i & 1) continue;
+      m0[i].Perceive(ctx[i], in.data(), extra, bit);
+    }
+    m1.Perceive(0, in1, nullptr, bit);
+    if (!o.no_sse) sse.Perceive(bit);
+    if (o.final_mode == 1) {
+      float err = (Logistic(fst) - bit) * o.final_lr;
+      fw[2 * c0] -= err * fa;
+      fw[2 * c0 + 1] -= err * fb;
+    }
+    c0 += c0 + bit;
+    if (c0 >= 256) c0 = 1;
+  }
+  return r;
+}
+
+void Print(const Result& r) {
+  printf("%-28s %10.0f bytes  (tf alone %10.0f)  mean|p-p_ref| %.2e\n   tenths:",
+      r.name.c_str(), r.total / 8, r.tf_only / 8, r.mismatch);
+  for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tenth[i] / 8);
+  printf("\n   tf    :");
+  for (int i = 0; i < 10; ++i) printf(" %7.0f", r.tf_tenth[i] / 8);
+  printf("\n");
+  fflush(stdout);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s mix.dump [key=value[,key=value...] ...]\n",
+        argv[0]);
+    return 1;
+  }
+  int fd = open(argv[1], O_RDONLY);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0) {
+    perror(argv[1]);
+    return 1;
+  }
+  size_t n_bits = st.st_size / kRecord;
+  const unsigned char* data = (const unsigned char*)mmap(NULL, st.st_size,
+      PROT_READ, MAP_PRIVATE, fd, 0);
+  if (data == MAP_FAILED) {
+    perror("mmap");
+    return 1;
+  }
+  printf("%zu bits (%zu bytes) in %s\n", n_bits, n_bits / 8, argv[1]);
+  std::vector<Options> variants;
+  if (argc == 2) variants.push_back(Options());
+  for (int i = 2; i < argc; ++i) {
+    Options o;
+    o.name = argv[i];
+    std::string s = argv[i];
+    size_t pos = 0;
+    while (pos < s.size()) {
+      size_t end = s.find(',', pos);
+      if (end == std::string::npos) end = s.size();
+      std::string kv = s.substr(pos, end - pos);
+      pos = end + 1;
+      size_t eq = kv.find('=');
+      if (eq == std::string::npos) continue;
+      std::string k = kv.substr(0, eq);
+      double v = atof(kv.c_str() + eq + 1);
+      if (k == "lr0") o.lr0_scale = v;
+      else if (k == "lr1") o.lr1_scale = v;
+      else if (k == "tfinit") o.tf_init = v;
+      else if (k == "nosse") o.no_sse = v != 0;
+      else if (k == "final") o.final_mode = v;
+      else if (k == "flr") o.final_lr = v;
+      else if (k == "fw") o.final_w = v;
+      else if (k == "skip") o.skip_mixers = v;
+      else {
+        fprintf(stderr, "unknown option %s\n", k.c_str());
+        return 1;
+      }
+    }
+    variants.push_back(o);
+  }
+  for (const Options& o : variants) Print(Run(data, n_bits, o));
+  return 0;
+}

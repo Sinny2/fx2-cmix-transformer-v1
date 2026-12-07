@@ -30,6 +30,7 @@
 
 namespace {
   const int kMinVocabFileSize = 10000;
+
 }
 
 int Help() {
@@ -812,6 +813,13 @@ bool RunCompression(bool enable_preprocess, const std::string& input_path,
   } else {
     ExtractVocab(temp_bytes, &temp_in, &vocab);
     temp_in.seekg(0, std::ios::beg);
+    if (!transformer_weights.empty()) {
+      // The transformer needs the whole enwik9 vocabulary even if the input
+      // (a truncated enwik9) lacks some of its bytes. No-op for enwik9.
+      for (int i = 0; i < 256; ++i) {
+        if (InEnwik9Vocab(i)) vocab[i] = true;
+      }
+    }
   }
 
   if (!extraction.save_ppmd_bytes.empty()) {

@@ -1,0 +1,102 @@
+# Overnight optimisation log
+
+Branch `overnight-opt`, started from `83f2603` (the 100,424,672-byte enwik9
+record). Every number below comes from `./bench.sh` (see its header for the
+exact procedure); the raw rows are in `experiments.csv`.
+
+## How the score is measured here
+
+`./bench.sh run <input>` runs `./cmix -e <input> <out>` in an empty directory,
+runs the self-extracting `archive9` it produces in another empty directory and
+compares the sha256 of `enwik9_uncompressed` with the input.
+
+* `total_bytes` = size of `archive9` = decompressor binary (UPX-packed) +
+  dictionary (cmix-compressed) + transformer weights + compressed data + 16
+  header bytes. This is exactly the quantity the Hutter Prize counts.
+* On a 1-2 MB proxy the constant part ("stub", 3,228,748 bytes at baseline)
+  is 93-96% of `total_bytes`, so each row also carries
+  `[payload=<compressed data bytes> stub=<rest> tf=<transformer loss>]` and
+  `bpc` = 8 * payload / input bytes.
+* How the two parts transfer to enwik9:
+  * a byte saved in the stub (binary, weights, dictionary) is a byte saved on
+    enwik9, exactly;
+  * a payload change does **not** transfer 1:1. enwik9's payload is
+    ~97,196,000 bytes (770x the enwik6 payload), but the 24 online-trained
+    mixers start from all-zero weights, so a 1-2 MB proxy is dominated by a
+    warm-up phase that is 0.1-0.2% of enwik9. Payload deltas are therefore
+    judged on both proxies and, where possible, on the second half of the
+    proxy only (`tools/mixsim`).
+
+Proxy inputs (prefixes of enwik9, not committed):
+
+| file | bytes | sha256 |
+|---|---|---|
+| `data/enwik6` | 1,000,000 | `369b688978f649681136198fb96db14c1616756260c55fb4b65e9bc049552cad` |
+| `data/enwik_2m` | 2,000,000 | `f35c97c117cef50d6650f334befce5415f727139e28d2ff6524e05f1d90bbc68` |
+
+## Things about the setup that were not as the mission brief assumed
+
+1. **`cmix -e` only worked on the full enwik9.** The split into
+   intro/articles/coda used hard-coded enwik9 line numbers, the article
+   reordering indexed a fixed 243,426-entry table, and the predictor refused
+   any input whose byte vocabulary was not exactly enwik9's 205 bytes. On
+   `data/enwik6` the unmodified binary wrote a 56 MB file of duplicated
+   articles and then segfaulted. Iteration 0 therefore contains a
+   *prefix-safe* version of that pipeline:
+   * `src/readalike_prepr/misc.h`: the split points are found from the data
+     (`  </page>` / `<mediawiki `); for enwik9 they evaluate to the old
+     constants (13146906 / 29 / 93 lines).
+   * `src/readalike_prepr/article_reorder.h`: articles of the stored order
+     that are not in the input are skipped.
+   * `src/predictor.cpp`, `src/runner.cpp`: the transformer runs in its fixed
+     205-token space and the result is mapped onto whatever vocabulary the
+     input has (identity for enwik9).
+
+   Verified on the real enwik9 (downloaded once to scratch, never committed):
+   the preprocessed stream `.ready4cmix` is byte-identical to the one the
+   original binary produces (sha1 `d55ba153d294979656142431d085268de46424c5`,
+   934,220,400 bytes), the vocabulary is unchanged, and the model-free
+   inverse restores enwik9 bit for bit. So enwik9 output is unchanged by
+   iteration 0; only truncated inputs behave differently (they work).
+2. **Three model processes do not fit in the VM.** Each compressor or
+   decompressor process peaks at ~5.7 GB RSS (plus a 14 GB disk-backed ppmd
+   heap, left untouched as required). Three at once get OOM-killed by the
+   cgroup, so at most two benchmark processes run in parallel.
+3. **Run times.** Each process start spends ~82 s decoding the embedded
+   dictionary with the old LSTM model before it sees any data. An enwik6
+   round trip is ~6 min + ~6 min, enwik_2m ~10.5 min + ~10.5 min. The
+   benchmarks are therefore started as background jobs (no foreground timeout
+   applies), compression and decompression of one input back to back, enwik6
+   and enwik_2m side by side. Because two jobs share the machine, wall-clock
+   columns are only comparable between rows that ran under the same load;
+   speed claims are made only from dedicated back-to-back runs.
+4. **`ORDER_STORE=1`** (bench default) embeds the article order uncompressed
+   in the *compressor*. It never reaches the archive, so `total_bytes` is
+   unaffected, and it saves ~3.5 minutes per build and per compression run.
+   `ORDER_STORE=0 ./build_and_construct_comp.sh` gives the exact submission
+   layout.
+5. **enwik8 was not needed**: the proxies are prefixes of enwik9, which is
+   what the transformer was trained on and what `-e` expects. Nothing from
+   the download is kept on disk outside `data/`.
+
+Guardrails kept throughout: `-mrecip=none` and the reciprocal-estimate /
+AVX2-only checks of `build_and_construct_comp.sh` (every build goes through
+it), `mmap_to_disk = true` in `src/models/ppmd.cpp`, no retraining of the
+transformer.
+
+## Where the bytes are (baseline)
+
+| part | bytes | notes |
+|---|---|---|
+| decompressor binary, UPX `-9` | 197,984 | 454,944 unpacked |
+| dictionary, cmix+LSTM coded | 100,096 | 411,996 raw |
+| transformer weights (`.tfwc2`) | 2,930,652 | 5.86M int4 + small float tensors |
+| header | 16 | |
+| **stub** | **3,228,748** | 3.2% of the enwik9 result |
+| enwik9 payload | ~97,196,000 | 1.326 bits per preprocessed token |
+
+## Iterations
+
+| iter | status | change | enwik6 total | enwik_2m total | note |
+|---|---|---|---|---|---|
+| 0 | BASELINE | upstream + prefix-safe `-e` pipeline, `bench.sh`, dev tools | 3,354,928 (payload 126,180, 1.00944 bpc, 363 s / 368 s, 5.7 GB) | 3,481,671 (payload 252,923, 1.01169 bpc, 642 s / 648 s, 5.7 GB) | both round trips sha256-identical; times taken with two jobs sharing the VM |

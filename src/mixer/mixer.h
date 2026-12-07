@@ -24,6 +24,9 @@ class Mixer {
       float learning_rate, unsigned int extra_input_size);
   float Mix();
   void Perceive(int bit);
+#ifdef FX2_DUMP_MIX
+  unsigned int DumpContext() const { return context_; }
+#endif
 
  private:
   ContextData* GetContextData();

@@ -127,13 +127,17 @@ void reorder() {
 
     std::ifstream infile2(".new_article_order");
     while (getline(infile2, line)) {
-      int res = remap[stoi(line)];  // Article numbers get remapped.
+      // Article numbers get remapped. Articles the input does not have (it
+      // may be a truncated enwik9) are skipped.
+      auto it = remap.find(stoi(line));
+      if (it == remap.end() || (unsigned)it->second >= vec.size()) continue;
+      int res = it->second;
       positions.push_back(res);
       used[res] = 1;
     }
   
-    if (positions.size() < NUM_OF_ARTICLES) {
-        for (int i = 0; i < NUM_OF_ARTICLES; i++) {
+    if (positions.size() < vec.size()) {
+        for (int i = 0; i < (int)vec.size(); i++) {
             if (used[i] == 0) {
                 positions.push_back(i);
             }
