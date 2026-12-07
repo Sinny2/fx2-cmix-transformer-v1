@@ -58,6 +58,7 @@ struct ContextManager {
   void UpdateWords();
   void UpdateRecentBytes();
   void UpdateWRTContext();
+  void UpdateLines();
 
   unsigned int bit_context_ = 1, wrt_state_ = 0, bpos=0;
   unsigned long long long_bit_context_ = 1, zero_context_ = 0, history_pos_ = 0,
@@ -85,6 +86,15 @@ struct ContextManager {
       ind4=0,context1_ind4=0,
       ind5=0,context1_ind5=0,
       mx19cxt=0;
+  // Contexts for input that is a list of short, mostly sorted lines: the
+  // bytes at and after the current column of the previous line, and whether
+  // the current line has been equal to the previous one so far. Only
+  // maintained when lines_ is set, which the predictor does when it runs
+  // without the transformer, i.e. for the embedded dictionary; it also puts
+  // them into the selectors of two mixers then (mx12, mx13).
+  bool lines_ = false;
+  unsigned long long line_start_ = 0, above_start_ = 0, above_len_ = 0,
+      column_ = 0, above_match_ = 1, above_byte_ = 0, above_[3] = {0, 0, 0};
   std::vector<unsigned char> history_, shared_map_;
   std::vector<unsigned long long> words_, recent_bytes_;
   llvm::SmallVector<ContextHash, 12> context_hash_contexts_;

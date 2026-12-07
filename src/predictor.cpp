@@ -270,6 +270,7 @@ Predictor::Predictor(const std::vector<bool>& vocab,
     AddPPMD();
     return;
   }
+  manager_.lines_ = options.transformer_weights.empty();
   AddBracket();
   // With load_transformer_probs the ppmd is not run: its mixer input is a
   // constant and the transformer's distributions come from the file.
@@ -388,6 +389,14 @@ void Predictor::AddDoubleIndirect() {
   indirect_ns_models_.emplace_back(manager_.nonstationary_, manager_.ind2,  manager_.bit_context_, delta, manager_.shared_map_);
   indirect_ns_models_.emplace_back(manager_.nonstationary_, manager_.ind3,  manager_.bit_context_, delta, manager_.shared_map_);
   indirect_ns_models_.emplace_back(manager_.nonstationary_, manager_.ind5,  manager_.bit_context_, delta, manager_.shared_map_);
+  // Without the transformer (the embedded dictionary is coded that way: a
+  // list of words, sorted within groups), three models of the line above.
+  if (manager_.lines_) {
+    for (const unsigned long long& context : manager_.above_) {
+      indirect_ns_models_.emplace_back(manager_.nonstationary_, context,
+          manager_.bit_context_, delta, manager_.shared_map_);
+    }
+  }
 }
 unsigned int Discretize(float p) {
   return 1 + 4094 * p;

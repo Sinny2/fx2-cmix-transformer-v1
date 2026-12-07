@@ -70,6 +70,38 @@ void ContextManager::UpdateHistory() {
   if (history_pos_ == history_.size()) history_pos_ = 0;
 }
 
+void ContextManager::UpdateLines() {
+  // Called after UpdateHistory() and before UpdateRecentBytes(): history_pos_
+  // is the position after the new byte c, recent_bytes_[0] the byte before c.
+  const unsigned long long c = bit_context_;
+  if (c == '\n') {
+    above_start_ = line_start_;
+    above_len_ = column_ + 1;
+    line_start_ = history_pos_;
+    column_ = 0;
+    above_match_ = 1;
+  } else {
+    if (c != above_byte_) above_match_ = 0;
+    ++column_;
+  }
+  // the previous line's bytes at this column and the next; 0 past its end
+  unsigned long long a[2];
+  for (int i = 0; i < 2; ++i) {
+    const unsigned long long col = column_ + i;
+    a[i] = col < above_len_ ?
+        history_[(above_start_ + col) % history_.size()] : 0;
+  }
+  above_byte_ = a[0];
+  const unsigned long long m = above_match_, above2 = a[0] << 8 | a[1],
+      col7 = column_ < 7 ? column_ : 7, col15 = column_ < 15 ? column_ : 15;
+  above_[0] = above2 << 4 | m << 3 | col7;
+  above_[1] = a[0] << 5 | m << 4 | col15;
+  above_[2] = (((above2 << 8 | c) << 8 | recent_bytes_[0]) << 1 | m) *
+      0x9E3779B97F4A7C15ULL >> 24;
+  mx12cxt = a[0] << 1 | m;
+  mx13cxt = m << 4 | col15;
+}
+
 void ContextManager::UpdateWords() {
   unsigned char c = bit_context_;
   if (c==CURLYCLOSE || c==CURLYOPENING ||c==SQUARECLOSE)    b3stream= (b3stream&0xfffffff8)+3;
@@ -125,8 +157,6 @@ void ContextManager::UpdateWords() {
 
    mx10cxt=c;
    mx11cxt=c;
-   mx12cxt=0;
-   mx13cxt=0;
   
    mx14 = c*256+recent_bytes_[0];
    mx15 = recent_bytes_[0]*256+recent_bytes_[1];
@@ -182,6 +212,7 @@ void ContextManager::UpdateContexts(int bit) {
     }
 
     UpdateHistory();
+    if (lines_) UpdateLines();
     UpdateWords();
     UpdateRecentBytes();
     UpdateWRTContext();
@@ -206,8 +237,8 @@ void ContextManager::UpdateContexts(int bit) {
   mx9=(mx9cxt)*256+long_bit_context_;
   mx10=(mx10cxt)*256+long_bit_context_;
   mx11=(mx11cxt)*256+long_bit_context_;
-  mx12=long_bit_context_;
-  mx13=long_bit_context_;
+  mx12=(mx12cxt)*256+long_bit_context_;
+  mx13=(mx13cxt)*256+long_bit_context_;
   mx16=(recent_bytes_[1])*256+long_bit_context_;
   mx17=(b3stream&0x3f)*256+long_bit_context_;// 7f or 3f
   
