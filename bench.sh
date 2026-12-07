@@ -73,6 +73,18 @@ row() {  # iter status target total bpc csec dsec rss description
   echo "$1,$2,$3,$4,$5,$6,$7,$8,$desc"
 }
 
+# read_time <file written by /usr/bin/time -f "%e %M"> <seconds var> <KB var>
+# A killed command makes time print "Command terminated by signal N" first,
+# so only the last line is used and anything non-numeric becomes 0.
+read_time() {
+  local sec=0 kb=0
+  read -r sec kb < <(tail -n 1 "$1" 2>/dev/null) || true
+  [[ $sec =~ ^[0-9.]+$ ]] || sec=0
+  [[ $kb =~ ^[0-9]+$ ]] || kb=0
+  printf -v "$2" %s "$sec"
+  printf -v "$3" %s "$kb"
+}
+
 run() {
   local input=$1 iter=${2:-?} desc=${3:-}
   if [ ! -f "$input" ]; then echo "no such input: $input" >&2; return 2; fi
@@ -90,7 +102,7 @@ run() {
   (cd "$dir/c" && /usr/bin/time -f "%e %M" -o time.txt \
       ./cmix -e "$target" "$target.comp" > out.txt 2> err.txt)
   local rc=$?
-  local csec crss; read -r csec crss < "$dir/c/time.txt" 2>/dev/null || true
+  local csec crss; read_time "$dir/c/time.txt" csec crss
   if [ $rc -ne 0 ] || [ ! -s "$dir/c/archive9" ]; then
     row "$iter" FAIL_COMPRESS "$target" 0 0 "${csec:-0}" 0 0 "$desc"
     [ "${BENCH_KEEP:-0}" = 1 ] || rm -rf "$dir"
@@ -108,7 +120,7 @@ run() {
   (cd "$dir/d" && /usr/bin/time -f "%e %M" -o time.txt \
       ./archive9 > out.txt 2> err.txt)
   rc=$?
-  local dsec drss; read -r dsec drss < "$dir/d/time.txt" 2>/dev/null || true
+  local dsec drss; read_time "$dir/d/time.txt" dsec drss
   local out_sha=none
   [ -f "$dir/d/enwik9_uncompressed" ] && \
       out_sha=$(sha256sum "$dir/d/enwik9_uncompressed" | awk '{print $1}')

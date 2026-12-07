@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include <algorithm>
 
 #include "../src/mixer/sse.h"
 
@@ -66,6 +67,11 @@ struct Options {
   int l1_ctx = 0;           // context of the second-layer mixer, see L1Context
   std::vector<int> l1_extra;  // contexts of further second-layer mixers, all
                             // averaged with the first one (l1x=1:2:8)
+  int l1_more = 0;          // further second-layer inputs: 1 adds the ppmd's
+                            // bit probability (first-layer input 459)
+  bool grad = false;        // print the first-layer inputs whose direct
+                            // weight in the final mix has the largest
+                            // accumulated gradient
   int l1b_join = 0;         // the second mixer only joins the average after
                             // this many bits (it is trained from the start)
   float l1b_gate_lr = 0;    // >0: instead of a fixed average, a two-weight
@@ -194,7 +200,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     m0[i].sched = o.sched;
   }
   Mixer m1;
-  m1.n_in = kMixers + 2;
+  m1.n_in = kMixers + 2 + o.l1_more;
   m1.lr = o.lr1 * o.lr1_scale;
   m1.sched = o.sched;
   m1.base.assign(m1.n_in, 0.0f);
@@ -202,6 +208,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   Mixer m1b = m1, m1g = m1;
   float gate[2] = {1, 0};
   std::vector<Mixer> mx;
+  std::vector<double> gsum(kInputs, 0.0), gsq(kInputs, 0.0), ghalf(kInputs, 0.0);
   unsigned char window[15] = {0};
   int articles = 0;
   g_article_tokens = 0;
@@ -216,7 +223,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
   for (int i = 0; i < 256; ++i) fw[2 * i] = 1 - o.final_w, fw[2 * i + 1] = o.final_w;
   unsigned int c0 = 1;
 
-  float extra[kMixers], in1[kMixers + 2];
+  float extra[kMixers], in1[kMixers + 8];
   unsigned int ctx[kMixers];
   std::vector<float> in(kInputs);
   for (size_t b = 0; b < n_bits; ++b) {
@@ -243,6 +250,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     in1[kMixers] = clamp(in[kFxcmIndex]);
     in1[kMixers + 1] = clamp(in[kTfIndex]);
+    if (o.l1_more >= 1) in1[kMixers + 2] = clamp(in[459]);
     unsigned int k1 = L1Context(o.l1_ctx, in[kTfIndex], c0, c1, bpos);
     unsigned int k1b = L1Context(o.l1b_ctx, in[kTfIndex], c0, c1, bpos);
     if (o.l1_inherit) {
@@ -278,6 +286,14 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     if (tf_raw == 0 || tf_raw == 1) p = tf_raw;
 
+    if (o.grad) {
+      float e = p - bit;
+      for (int k = 0; k < kInputs; ++k) {
+        gsum[k] += e * in[k];
+        gsq[k] += in[k] * in[k];
+        if (b * 2 >= n_bits) ghalf[k] += e * in[k];
+      }
+    }
     double c = Cost(p, bit, o.coder_bits);
     r.total += c;
     r.tenth[b * 10 / n_bits] += c;
@@ -320,6 +336,19 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
   }
   r.articles = articles;
+  if (o.grad) {
+    std::vector<std::pair<double, int>> order;
+    for (int k = 0; k < kInputs; ++k) {
+      order.push_back({-fabs(gsum[k]) / sqrt(gsq[k] + 1e-9), k});
+    }
+    std::sort(order.begin(), order.end());
+    printf("inputs by |sum err*x| / sqrt(sum x^2):\n");
+    for (int i = 0; i < 30; ++i) {
+      int k = order[i].second;
+      printf("  input %3d  score %8.3f  sum %10.1f  (2nd half %10.1f)  rms %.3f\n",
+          k, -order[i].first, gsum[k], ghalf[k], sqrt(gsq[k] / n_bits));
+    }
+  }
   return r;
 }
 
@@ -398,6 +427,8 @@ int main(int argc, char** argv) {
       else if (k == "l1b") o.l1b_ctx = v;
       else if (k == "inherit") o.l1_inherit = v != 0;
       else if (k == "join") o.l1b_join = v;
+      else if (k == "grad") o.grad = v != 0;
+      else if (k == "l1more") o.l1_more = v;
       else if (k == "gatelr") o.l1b_gate_lr = v;
       else if (k == "stmax") o.st_max = v;
       else {

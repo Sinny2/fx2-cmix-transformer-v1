@@ -11,3 +11,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 4,KEEP,enwik_2m,3349068,1.01176,667.11,641.91,5709,[payload=252939 stub=3096129 tf=1.250846] binary diet: no unwind tables; non-PIE; no build-id/relro/segment padding; -Os for weight-loading code
 5,KEEP,enwik6,3222457,1.00919,364.06,352.28,5691,[payload=126149 stub=3096308 tf=1.272492] exact logit of the transformer's bit probability beyond 1-1e-4 (was clamped)
 5,KEEP,enwik_2m,3349212,1.01162,624.95,614.79,5709,[payload=252904 stub=3096308 tf=1.250846] exact logit of the transformer's bit probability beyond 1-1e-4 (was clamped)
+6,KEEP,enwik_2m,3349151,1.01122,639.73,599.86,5709,[payload=252804 stub=3096347 tf=1.250846] final probability = average of the SSE stage's input and output
+6,KEEP,enwik6,3222451,1.00883,336.37,336.29,5691,[payload=126104 stub=3096347 tf=1.272492] final probability = average of the SSE stage's input and output

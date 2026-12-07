@@ -547,7 +547,10 @@ float Predictor::Predict() {
   layers_[1].SetStretchedInput(mixer_0_.size() + 1, layers_[0].Inputs()[byte_mixer_index]);
 
   float p = Sigmoid::Logistic(mixer_1_[0].Mix());
-  p = sse_.Predict(p);
+  // The SSE stage works on 15-bit probabilities and needs time to learn its
+  // contexts; averaging its output with its input keeps what it gains in the
+  // middle of the range without paying for what it loses near 0 and 1.
+  p = 0.5f * (p + sse_.Predict(p));
 #ifdef FX2_DUMP_MIX
   DumpWrite(byte_mixer_override >= 0 ? &byte_mixer_override : &p, 4);
 #endif
