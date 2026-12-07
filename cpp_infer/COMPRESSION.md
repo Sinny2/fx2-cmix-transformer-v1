@@ -67,13 +67,52 @@ tables came from different hardware). Its emulation reproduces `fmaf` exactly:
 double arithmetic (exact product + one rounding) with a detect-and-redo of
 double-rounding hazards via exact rational arithmetic.
 
-## Stream format (v2)
+## v3: a better adaptive bit model (what the submission embeds)
 
-`FX2TFWC2` magic, `u32 n_tensors`, then a single LZMA-style range-coded
-stream (11-bit adaptive binary probabilities, shift-5 update, bit-tree symbol
-coding). Per tensor: name length + name chars + dtype + ndim + 4-byte dims +
-encoding byte, then the payload per the encoding
-(`ENC_RAW/INT4/BF16/PLANE4/ROPE_SIN/ROPE_COS`). The Python encoder and both
-decoders must stay in exact sync.
+v2's bit model is LZMA's: 11-bit probabilities moved 1/32 of the way towards
+each coded bit. For data this close to stationary that is the wrong model
+twice over: the constant 1/32 step keeps every probability jittering around
+its true value, and 11 bits cannot represent the skewed ones precisely. The
+int4 stream alone came out 25.7 KB above its order-0 entropy.
+
+v3 keeps every context, tree and payload encoding of v2 and replaces only the
+bit model: 16-bit probabilities, and a per-bit count `n` so that the update
+step is `1/(n + 2)` -- the probability is the running frequency while the
+count is small, and an exponential average with window `limit` once it
+saturates. The limit is a per-model constant, tuned on this file:
+
+| model | limit | reason |
+|---|---|---|
+| int4 weight tree | 1023 | i.i.d. source; larger limits gain < 100 B |
+| bf16 hi / lo byte | 8 / 16 | few symbols per context, drifting |
+| f32/i32 byte planes | 60 | |
+| tensor names | 4 | sparse order-2 contexts |
+| metadata | 126 | |
+
+| format | size |
+|---|---|
+| FX2TFWC2 | 2,930,652 |
+| FX2TFWC3 | 2,897,798 (-32,854) |
+
+The v1/v2/raw paths were removed from the C++ decoder, which now reads v3
+only; `pysrc/weights_compress.py` still reads every version.
+
+    python -m pysrc.weights_compress recompress3 in.tfwc2 out.tfwc3
+
+converts without torch and verifies the result by decoding it again.
+
+Tried and rejected for v3: contexts for the int4 weights (previous weight,
+row or column position, per-tensor models: all <= 1 KB, the weights are
+i.i.d. to within noise).
+
+## Stream format (v2 and v3)
+
+`FX2TFWC2`/`FX2TFWC3` magic, `u32 n_tensors`, then a single range-coded
+stream of adaptive bits with bit-tree symbol coding (v2: 11-bit
+probabilities, shift-5 update; v3: 16-bit probabilities, count-based update,
+`bound = (range >> 16) * p`). Per tensor: name length + name chars + dtype +
+ndim + 4-byte dims + encoding byte, then the payload per the encoding
+(`ENC_RAW/INT4/BF16/PLANE4/ROPE_SIN/ROPE_COS`). The Python encoder and the
+decoder must stay in exact sync.
 
 Decode time for the full file: < 0.3 s single-threaded (EPYC 7702).

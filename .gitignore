@@ -4,3 +4,4 @@ run/
 pgo_data/
 /cmix
 /progress.log
+pysrc/__pycache__/

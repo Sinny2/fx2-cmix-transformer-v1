@@ -3,3 +3,5 @@ iter,status,target,total_bytes,bpc,compress_sec,decompress_sec,peak_rss_mb,descr
 0,OK,enwik_2m,3481671,1.01169,642.11,648.07,5708,[payload=252923 stub=3228748 tf=1.250810] baseline: upstream + prefix-safe -e pipeline
 1,KEEP,enwik6,3325584,1.00944,381.22,371.20,5691,[payload=126180 stub=3199404 tf=1.272582] upx --ultra-brute (lzma) instead of -9
 1,KEEP,enwik_2m,3452327,1.01169,670.18,634.88,5709,[payload=252923 stub=3199404 tf=1.250810] upx --ultra-brute (lzma) instead of -9
+2,KEEP,enwik6,3292134,1.00944,390.44,381.39,5691,[payload=126180 stub=3165954 tf=1.272582] weights container v3: 16-bit count-adaptive bit model
+2,KEEP,enwik_2m,3418877,1.01169,674.32,667.54,5709,[payload=252923 stub=3165954 tf=1.250810] weights container v3: 16-bit count-adaptive bit model

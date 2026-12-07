@@ -69,6 +69,11 @@ struct Options {
                             // every bit instead of from zero
   int l1b_ctx = -1;         // >=0: a second second-layer mixer with this
                             // context; the two are averaged (stretch domain)
+  float sched = 1;          // divides the step thresholds of the learning
+                            // rate decay schedule, to reach on a short
+                            // dump the rates enwik9 runs at after 25M bits
+  int coder_bits = 16;      // resolution of the coder's probabilities
+  float sse_mix = 1;        // final p = sse_mix * SSE(p) + (1 - sse_mix) * p
   float tf_eps = 0;         // >0: exact logit of the transformer's bit
                             // probability clamped to [eps, 1-eps], instead of
                             // the table logit clamped at 1e-4
@@ -80,7 +85,7 @@ float Logistic(float p) { return 1 / (1 + exp(-p)); }
 
 struct Mixer {
   int n_in = 0, n_extra = 0;
-  float lr = 0, p = 0;
+  float lr = 0, p = 0, sched = 1;
   unsigned long long steps = 0;
   std::unordered_map<unsigned int, std::vector<float>> map;
   std::vector<float> base;
@@ -103,11 +108,11 @@ struct Mixer {
   void Perceive(unsigned int context, const float* in, const float* extra,
       int bit) {
     float decay = 0.2f;
-    if (steps < 25000000) {
+    if (steps < 25000000 / sched) {
       decay = 0.3f;
-      if (steps < 5000000) {
+      if (steps < 5000000 / sched) {
         decay = 0.7f;
-        if (steps < 1000000) decay = 1.0f;
+        if (steps < 1000000 / sched) decay = 1.0f;
       }
     }
     ++steps;
@@ -120,9 +125,9 @@ struct Mixer {
   }
 };
 
-double Cost(float p, int bit) {
-  unsigned int p16 = 1 + 65534 * p;  // Encoder::Discretize
-  double q = p16 / 65536.0;
+double Cost(float p, int bit, int bits = 16) {
+  double scale = (double)(1ull << bits);
+  double q = floor(1 + (scale - 2) * (double)p) / scale;  // Encoder::Discretize
   return -log2(bit ? q : 1 - q);
 }
 
@@ -171,10 +176,12 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     m0[i].n_extra = i;
     m0[i].lr = kLearningRates[i] * o.lr0_scale;
     m0[i].base.assign(kInputs + i, 0.0f);
+    m0[i].sched = o.sched;
   }
   Mixer m1;
   m1.n_in = kMixers + 2;
   m1.lr = o.lr1 * o.lr1_scale;
+  m1.sched = o.sched;
   m1.base.assign(m1.n_in, 0.0f);
   (*m1.Get(0))[kMixers + 1] = o.tf_init;
   Mixer m1b = m1, m1g = m1;
@@ -225,7 +232,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     float st1 = m1.Mix(k1, in1, nullptr);
     if (o.l1b_ctx >= 0) st1 = 0.5f * (st1 + m1b.Mix(k1b, in1, nullptr));
     float p = Logistic(st1);
-    if (!o.no_sse) p = sse.Predict(p);
+    if (!o.no_sse) p = o.sse_mix * sse.Predict(p) + (1 - o.sse_mix) * p;
     float fst = 0, fa = 0, fb = 0;
     if (o.final_mode == 1) {
       float pc = p < 1e-5f ? 1e-5f : p > 1 - 1e-5f ? 1 - 1e-5f : p;
@@ -236,7 +243,7 @@ Result Run(const unsigned char* data, size_t n_bits, const Options& o) {
     }
     if (tf_raw == 0 || tf_raw == 1) p = tf_raw;
 
-    double c = Cost(p, bit);
+    double c = Cost(p, bit, o.coder_bits);
     r.total += c;
     r.tenth[b * 10 / n_bits] += c;
     r.mismatch += fabs(p - p_ref);
@@ -325,6 +332,9 @@ int main(int argc, char** argv) {
       else if (k == "fw") o.final_w = v;
       else if (k == "skip") o.skip_mixers = v;
       else if (k == "tfeps") o.tf_eps = v;
+      else if (k == "cbits") o.coder_bits = v;
+      else if (k == "sched") o.sched = v;
+      else if (k == "ssemix") o.sse_mix = v;
       else if (k == "l1") o.l1_ctx = v;
       else if (k == "l1b") o.l1b_ctx = v;
       else if (k == "inherit") o.l1_inherit = v != 0;

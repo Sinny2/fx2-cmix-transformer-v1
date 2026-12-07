@@ -26,7 +26,14 @@ convert / verify from the command line (run from the repository root):
     python -m pysrc.weights_compress compress1  cpp_infer/data/weights.bin cpp_infer/data/weights.c1
     python -m pysrc.weights_compress decompress cpp_infer/data/weights.c2  /tmp/roundtrip.bin
     python -m pysrc.weights_compress verify     cpp_infer/data/weights.bin cpp_infer/data/weights.c2
-(decompress/verify detect the format from the magic)
+    python -m pysrc.weights_compress compress3   cpp_infer/data/weights.bin models/x.tfwc3
+    python -m pysrc.weights_compress recompress3 models/x.tfwc2 models/x.tfwc3
+(decompress/verify detect the format from the magic; recompress3 converts a
+v2 file to v3 and is the only command that works without torch)
+
+format v3, magic FX2TFWC3: v2 with better adaptive bit models, see the
+comment above MAGIC_V3.  it is the format the compressor embeds and the only
+one the C++ decoder still reads.
 """
 
 import struct
@@ -35,14 +42,29 @@ from fractions import Fraction
 
 import numpy as np
 
-from pysrc.export_weights import (
-    DTYPE_BF16_BITS,
-    DTYPE_FLOAT32,
-    DTYPE_INT8,
-    DTYPE_INT32,
-    _DTYPE_TO_NUMPY,
-    read_tensor_file,
-)
+try:
+    from pysrc.export_weights import (
+        DTYPE_BF16_BITS,
+        DTYPE_FLOAT32,
+        DTYPE_INT8,
+        DTYPE_INT32,
+        _DTYPE_TO_NUMPY,
+        read_tensor_file,
+    )
+except ImportError:
+    # export_weights needs torch; converting between the compressed formats
+    # (compress3) does not, so fall back to the bare definitions
+    DTYPE_INT8 = 0
+    DTYPE_BF16_BITS = 1
+    DTYPE_FLOAT32 = 2
+    DTYPE_INT32 = 3
+    _DTYPE_TO_NUMPY = {
+        DTYPE_INT8: np.int8,
+        DTYPE_BF16_BITS: np.uint16,
+        DTYPE_FLOAT32: np.float32,
+        DTYPE_INT32: np.int32,
+    }
+    read_tensor_file = None
 
 MAGIC_V1 = b"FX2TFWC1"
 
@@ -559,7 +581,12 @@ def write_tensor_file_v2(
         f.write(enc.finish())
 
 
-def read_tensor_file_v2(filename: str) -> dict[str, tuple[int, np.ndarray]]:
+def read_tensor_file_v2(
+    filename: str, encodings: dict[str, int] | None = None
+) -> dict[str, tuple[int, np.ndarray]]:
+    """if `encodings` is given it is filled with every tensor's payload
+    encoding, and the rope tables (which are not stored) are returned as
+    zeros instead of being recomputed, which takes minutes"""
     with open(filename, "rb") as f:
         assert f.read(8) == MAGIC_V2
         (n_tensors,) = struct.unpack("<I", f.read(4))
@@ -619,9 +646,12 @@ def read_tensor_file_v2(filename: str) -> dict[str, tuple[int, np.ndarray]]:
             assert dtype_code == DTYPE_FLOAT32 and len(shape) == 2
             inv_code, inv = tensors["rope.inv_freq"]
             assert inv_code == DTYPE_FLOAT32 and inv.shape == (shape[1],)
-            array = cuda_rope_table(
-                inv, shape[0], cos=encoding == ENC_ROPE_COS
-            )
+            if encodings is None:
+                array = cuda_rope_table(
+                    inv, shape[0], cos=encoding == ENC_ROPE_COS
+                )
+            else:
+                array = np.zeros(shape, dtype=np.float32)
         else:
             assert encoding == ENC_RAW
             probs = models.raw
@@ -632,7 +662,279 @@ def read_tensor_file_v2(filename: str) -> dict[str, tuple[int, np.ndarray]]:
 
         assert name not in tensors
         tensors[name] = (dtype_code, array)
+        if encodings is not None:
+            encodings[name] = encoding
     return tensors
+
+
+# ---------------------------------------------------------------------------
+# format v3
+# ---------------------------------------------------------------------------
+#
+# the same stream layout and contexts as v2, but every adaptive bit is a
+# 16-bit probability with a count: the update moves the probability towards
+# the coded bit by 1/(count + 2) and the count saturates at a per-model
+# limit.  the first updates are large (the model learns a context from a
+# handful of symbols) and the later ones small (the estimate stops jittering
+# around its target).  v2's fixed shift-5 update of an 11-bit probability is
+# noisy enough to cost the 5.9M quantized weights 0.035 bits each over their
+# order-0 entropy; v3 codes them 28KB smaller, and the tensor names 2.9KB
+# smaller.  the raw byte model is gone (nothing used it).
+
+MAGIC_V3 = b"FX2TFWC3"
+
+# count limits, per model (weights_io_compressed.cpp has the same table)
+_LIMIT_META = 126
+_LIMIT_NAME = 4
+_LIMIT_INT4 = 1023
+_LIMIT_BF16_HI = 8
+_LIMIT_BF16_LO = 16
+_LIMIT_PLANE = 60
+
+_P_MIN = 32
+_P_MAX = 65536 - 32
+
+
+class _Bits:
+    """a lazily grown table of adaptive bits: [probability of 0, count]"""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.table: dict[int, list] = {}
+
+    def get(self, idx: int) -> list:
+        st = self.table.get(idx)
+        if st is None:
+            st = self.table[idx] = [32768, 0]
+        return st
+
+    def update(self, st: list, bit: int) -> None:
+        p, n = st
+        if bit == 0:
+            p += (65536 - p) // (n + 2)
+            if p > _P_MAX:
+                p = _P_MAX
+        else:
+            p -= p // (n + 2)
+            if p < _P_MIN:
+                p = _P_MIN
+        st[0] = p
+        if n < self.limit:
+            st[1] = n + 1
+
+
+class BinEncoder3(BinEncoder):
+    def encode_bit3(self, bits: _Bits, idx: int, bit: int) -> None:
+        st = bits.get(idx)
+        bound = (self.range >> 16) * st[0]
+        if bit == 0:
+            self.range = bound
+        else:
+            self.low += bound
+            self.range -= bound
+        bits.update(st, bit)
+        while self.range < _TOP:
+            self.range = self.range << 8
+            self._shift_low()
+
+    def encode_tree3(self, bits: _Bits, base: int, nbits: int, symbol: int) -> None:
+        node = 1
+        for k in range(nbits - 1, -1, -1):
+            bit = (symbol >> k) & 1
+            self.encode_bit3(bits, base + node, bit)
+            node = (node << 1) | bit
+
+
+class BinDecoder3(BinDecoder):
+    def decode_bit3(self, bits: _Bits, idx: int) -> int:
+        st = bits.get(idx)
+        bound = (self.range >> 16) * st[0]
+        if self.code < bound:
+            self.range = bound
+            bit = 0
+        else:
+            self.code -= bound
+            self.range -= bound
+            bit = 1
+        bits.update(st, bit)
+        while self.range < _TOP:
+            self.code = ((self.code << 8) | self._byte()) & _MASK32
+            self.range = self.range << 8
+        return bit
+
+    def decode_tree3(self, bits: _Bits, base: int, nbits: int) -> int:
+        node = 1
+        for _ in range(nbits):
+            node = (node << 1) | self.decode_bit3(bits, base + node)
+        return node - (1 << nbits)
+
+
+class _Models3:
+    def __init__(self) -> None:
+        self.meta = _Bits(_LIMIT_META)  # base: prev meta byte * 256
+        self.meta_prev = 0
+        self.name = _Bits(_LIMIT_NAME)  # base: (prev2 * 256 + prev1) * 256
+        self.int4 = _Bits(_LIMIT_INT4)
+        self.bf16_hi = _Bits(_LIMIT_BF16_HI)
+        self.bf16_lo = _Bits(_LIMIT_BF16_LO)  # base: hi byte * 256
+        self.plane = _Bits(_LIMIT_PLANE)  # base: (byte position mod 4) * 256
+
+
+def write_tensor_file_v3(
+    filename: str,
+    entries: list[tuple[str, int, np.ndarray]],
+    encodings: dict[str, int] | None = None,
+) -> None:
+    """`encodings` (from read_tensor_file_v2) forces the payload encodings
+    instead of deriving them, which for the rope tables means recomputing
+    and comparing them"""
+    enc = BinEncoder3()
+    m = _Models3()
+
+    def put_meta(b: int) -> None:
+        enc.encode_tree3(m.meta, m.meta_prev * 256, 8, b)
+        m.meta_prev = b
+
+    seen: dict[str, np.ndarray] = {}
+    for name, dtype_code, array in entries:
+        assert array.dtype == _DTYPE_TO_NUMPY[dtype_code], name
+        data = np.ascontiguousarray(array)
+        encoded = name.encode()
+        assert len(encoded) <= 255, name
+
+        put_meta(len(encoded))
+        c2 = c1 = 0
+        for ch in encoded:
+            enc.encode_tree3(m.name, (c2 * 256 + c1) * 256, 8, ch)
+            c2, c1 = c1, ch
+        put_meta(dtype_code)
+        assert data.ndim <= 255
+        put_meta(data.ndim)
+        for d in data.shape:
+            for k in range(4):
+                put_meta((d >> (8 * k)) & 0xFF)
+
+        if encodings is not None:
+            encoding = encodings[name]
+        else:
+            encoding = _pick_encoding(name, dtype_code, data, seen)
+        assert encoding != ENC_RAW, name
+        put_meta(encoding)
+
+        if encoding == ENC_INT4:
+            for v in (data.astype(np.int32).ravel() + 7).tolist():
+                enc.encode_tree3(m.int4, 0, 4, v)
+        elif encoding == ENC_BF16:
+            for v in data.reshape(-1).tolist():
+                hi = v >> 8
+                enc.encode_tree3(m.bf16_hi, 0, 8, hi)
+                enc.encode_tree3(m.bf16_lo, hi * 256, 8, v & 0xFF)
+        elif encoding == ENC_PLANE4:
+            for i, b in enumerate(data.tobytes()):
+                enc.encode_tree3(m.plane, (i & 3) * 256, 8, b)
+        else:
+            assert encoding in (ENC_ROPE_SIN, ENC_ROPE_COS)
+
+        if dtype_code == DTYPE_FLOAT32:
+            seen[name] = data
+
+    with open(filename, "wb") as f:
+        f.write(MAGIC_V3)
+        f.write(struct.pack("<I", len(entries)))
+        f.write(enc.finish())
+
+
+def read_tensor_file_v3(
+    filename: str, encodings: dict[str, int] | None = None
+) -> dict[str, tuple[int, np.ndarray]]:
+    """`encodings`: as for read_tensor_file_v2"""
+    with open(filename, "rb") as f:
+        assert f.read(8) == MAGIC_V3
+        (n_tensors,) = struct.unpack("<I", f.read(4))
+        dec = BinDecoder3(f.read())
+    m = _Models3()
+
+    def get_meta() -> int:
+        b = dec.decode_tree3(m.meta, m.meta_prev * 256, 8)
+        m.meta_prev = b
+        return b
+
+    tensors: dict[str, tuple[int, np.ndarray]] = {}
+    for _ in range(n_tensors):
+        name_len = get_meta()
+        chars = bytearray()
+        c2 = c1 = 0
+        for _ in range(name_len):
+            ch = dec.decode_tree3(m.name, (c2 * 256 + c1) * 256, 8)
+            chars.append(ch)
+            c2, c1 = c1, ch
+        name = chars.decode()
+        dtype_code = get_meta()
+        ndim = get_meta()
+        shape = []
+        for _ in range(ndim):
+            d = 0
+            for k in range(4):
+                d |= get_meta() << (8 * k)
+            shape.append(d)
+        shape = tuple(shape)
+        count = int(np.prod(shape)) if ndim else 1
+        encoding = get_meta()
+
+        dtype = np.dtype(_DTYPE_TO_NUMPY[dtype_code])
+        if encoding == ENC_INT4:
+            assert dtype_code == DTYPE_INT8
+            array = np.array(
+                [dec.decode_tree3(m.int4, 0, 4) - 7 for _ in range(count)],
+                dtype=np.int8,
+            ).reshape(shape)
+        elif encoding == ENC_BF16:
+            assert dtype_code == DTYPE_BF16_BITS
+            vals = np.empty(count, dtype=np.uint16)
+            for i in range(count):
+                hi = dec.decode_tree3(m.bf16_hi, 0, 8)
+                lo = dec.decode_tree3(m.bf16_lo, hi * 256, 8)
+                vals[i] = (hi << 8) | lo
+            array = vals.reshape(shape)
+        elif encoding == ENC_PLANE4:
+            raw = bytes(
+                dec.decode_tree3(m.plane, (i & 3) * 256, 8)
+                for i in range(count * 4)
+            )
+            array = np.frombuffer(raw, dtype=dtype).reshape(shape)
+        else:
+            assert encoding in (ENC_ROPE_SIN, ENC_ROPE_COS)
+            assert dtype_code == DTYPE_FLOAT32 and len(shape) == 2
+            inv_code, inv = tensors["rope.inv_freq"]
+            assert inv_code == DTYPE_FLOAT32 and inv.shape == (shape[1],)
+            if encodings is None:
+                array = cuda_rope_table(
+                    inv, shape[0], cos=encoding == ENC_ROPE_COS
+                )
+            else:
+                array = np.zeros(shape, dtype=np.float32)
+
+        assert name not in tensors
+        tensors[name] = (dtype_code, array)
+        if encodings is not None:
+            encodings[name] = encoding
+    return tensors
+
+
+def recompress_v3(source: str, target: str) -> None:
+    """FX2TFWC2 or FX2TFWC3 file -> FX2TFWC3 file, without torch and without
+    recomputing the rope tables: every tensor keeps its payload encoding"""
+    with open(source, "rb") as f:
+        magic = f.read(8)
+    reader = {MAGIC_V2: read_tensor_file_v2, MAGIC_V3: read_tensor_file_v3}[magic]
+    encodings: dict[str, int] = {}
+    tensors = reader(source, encodings)
+    entries = [(name, code, array) for name, (code, array) in tensors.items()]
+    write_tensor_file_v3(target, entries, encodings)
+    check_encodings: dict[str, int] = {}
+    _verify_equal(tensors, read_tensor_file_v3(target, check_encodings))
+    assert check_encodings == encodings
+    assert list(check_encodings) == list(encodings)  # same tensor order
 
 
 def _entries_from_reference(filename: str) -> list[tuple[str, int, np.ndarray]]:
@@ -664,6 +966,8 @@ def _read_compressed(filename: str) -> dict[str, tuple[int, np.ndarray]]:
         return read_tensor_file_v1(filename)
     if magic == MAGIC_V2:
         return read_tensor_file_v2(filename)
+    if magic == MAGIC_V3:
+        return read_tensor_file_v3(filename)
     raise ValueError(f"{filename}: unknown magic {magic!r}")
 
 
@@ -672,12 +976,16 @@ def main() -> None:
 
     usage = (
         "usage: python -m pysrc.weights_compress"
-        " {compress|compress1|decompress|verify} <input> <output|compressed>"
+        " {compress|compress1|compress3|recompress3|decompress|verify}"
+        " <input> <output|compressed>"
     )
     if len(sys.argv) != 4:
         sys.exit(usage)
     command, a, b = sys.argv[1:]
-    if command not in ("compress", "compress1", "decompress", "verify"):
+    if command not in (
+        "compress", "compress1", "compress3", "recompress3", "decompress",
+        "verify",
+    ):
         sys.exit(usage)
 
     # Check the input files up front so a typo is reported as such instead of
@@ -692,9 +1000,19 @@ def main() -> None:
                 else f"error: input file {path!r} is not a regular file"
             )
 
-    if command in ("compress", "compress1"):
+    if command == "recompress3":
+        recompress_v3(a, b)
+        print(
+            f"{a} ({os.path.getsize(a)} bytes) -> {b} "
+            f"({os.path.getsize(b)} bytes), same tensors"
+        )
+    elif command in ("compress", "compress1", "compress3"):
         entries = _entries_from_reference(a)
-        writer = write_tensor_file_v2 if command == "compress" else write_tensor_file_v1
+        writer = {
+            "compress": write_tensor_file_v2,
+            "compress1": write_tensor_file_v1,
+            "compress3": write_tensor_file_v3,
+        }[command]
         writer(b, entries)
         _verify_equal(dict(read_tensor_file(a)), _read_compressed(b))
         print(

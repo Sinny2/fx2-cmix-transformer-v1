@@ -101,3 +101,4 @@ transformer.
 |---|---|---|---|---|---|
 | 0 | BASELINE | upstream + prefix-safe `-e` pipeline, `bench.sh`, dev tools | 3,354,928 (payload 126,180, 1.00944 bpc, 363 s / 368 s, 5.7 GB) | 3,481,671 (payload 252,923, 1.01169 bpc, 642 s / 648 s, 5.7 GB) | both round trips sha256-identical; times taken with two jobs sharing the VM |
 | 1 | KEEP | pack the binary with `upx --ultra-brute` (LZMA) instead of `-9` (NRV): 197,984 -> 168,640 bytes | 3,325,584 (**-29,344**) | 3,452,327 (**-29,344**) | payload identical; unpacking adds milliseconds |
+| 2 | KEEP | weights container v3 (`FX2TFWC3`): same contexts as v2, but 16-bit probabilities with a count-based adaptation rate instead of LZMA's 11-bit shift-5 model; v1/v2 decoders dropped from the binary. Weights 2,930,652 -> 2,897,798, binary 168,640 -> 168,044 | 3,292,134 (**-33,450**) | 3,418,877 (**-33,450**) | lossless re-encoding of the same tensors: payload and transformer loss identical |

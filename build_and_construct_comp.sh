@@ -122,10 +122,11 @@ if [ "${ORDER_STORE:-0}" = "1" ]; then
 else
   ./cmix_orig -c $ROOT/src/readalike_prepr/data/new_article_order ./comp_order
 fi
-# the transformer weights are already losslessly compressed (FX2TFWC2, made by
-# pysrc/weights_compress.py from the export of models/6m-q4-fp32.tch) and are
-# loaded directly in that format, so they are appended as-is
-cp $ROOT/models/6m-q4-fp32.tfwc2 ./comp_tfweights
+# the transformer weights are already losslessly compressed (FX2TFWC3, made by
+# pysrc/weights_compress.py from the export of models/6m-q4-fp32.tch; see
+# cpp_infer/COMPRESSION.md) and are loaded directly in that format, so they
+# are appended as-is
+cp $ROOT/models/6m-q4-fp32.tfwc3 ./comp_tfweights
 # creating a header with size of the above files
 ./cmix_orig -h $(wc -c ./comp_dict | awk '{print $1}') $(wc -c ./comp_order | awk '{print $1}') 0 $(wc -c ./comp_tfweights | awk '{print $1}')
 
