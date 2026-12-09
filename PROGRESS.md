@@ -138,7 +138,7 @@ before, so compressor and decompressor still have to be the very same
 binary; `-mrecip=none`, the reciprocal-estimate check, the AVX2-only check
 and `mmap_to_disk = true` are untouched.
 
-## Full enwik9 run (in progress)
+## Full enwik9 run (stopped at 6.21%)
 
 Started 2026-12-08 23:57 UTC in the cloud session, with the compressor of
 iteration 20 (`run/cmix`, sha256 `7a486e88...`), because no other machine
@@ -185,6 +185,18 @@ Log:
   projection becomes about -63 KB of payload plus the certain -203,296
   bytes of decompressor, dictionary and weights: about 100,158,000 bytes
   against the record's 100,424,672.
+
+* 2026-12-09 06:45 UTC: stopped at 6.21% (6,247,136 bytes of output), on
+  the user's decision. cmix-neif 2.0 (Marcus Woelk, 93,388,956 bytes) passed
+  the organisers' tests on 2026-12-03; this compressor was heading for
+  about 100.16 MB and cannot reach that, so the remaining ~72 hours would
+  have confirmed a result that is no longer competitive. What the run did
+  establish: the gain over the baseline at scale (-0.075% of the payload,
+  not the proxies' -0.135%); that the speed at scale is about 1.3% of the
+  stream per hour for both compressors (about 78 hours for enwik9: the
+  speed-up measured on the 1-2 MB proxies does not carry over); and that
+  `tools/frz` brings a run back after a VM restart on another kernel.
+  The last checkpoint (06:44, 6.20%) is still in `bench_work/full/store`.
 
 ## How the score is measured here
 
