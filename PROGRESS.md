@@ -162,8 +162,29 @@ The stages of `cmix -e` are run by hand so that the model is a process of
 its own (README of `tools/frz`); when it ends, `archive9` has to be
 assembled as described there.
 
-Progress is recorded in `full_run_progress.csv` (one line per percent, with
-the baseline's bytes at the same position where the baseline was run).
+Progress is recorded in `full_run_progress.csv` (with the baseline's bytes
+at the same position where the baseline was run).
+
+Log:
+
+* 2026-12-08 23:57 UTC: started. The baseline compressor (commit `408fa30`)
+  was started next to it at 00:52 on the same preprocessed stream (the two
+  streams are byte-identical, 586,459,020 bytes), to compare the compressed
+  size at every 0.01%.
+* 2026-12-09 04:41 UTC: the VM restarted (new kernel build, uptime reset)
+  while the session was active, with the run at 6.06% and the baseline at
+  4.56%. The disk survived. `recover.sh` thawed the checkpoint of 02:46
+  (3.57%); the continued run reproduces the lost process's `progress.log`
+  exactly. Checkpoints are now taken every 30 minutes. The baseline run was
+  not continued.
+* Baseline comparison over the first 4.56% of the stream (4.34 MB of
+  output): the new model's output is 3,242 bytes smaller, -0.075%. Per
+  segment: -0.102% (0-1%), -0.081% (1-2%), -0.061% (2-3%), -0.071% (3-4%),
+  -0.063% (4-4.56%). The 2 MB proxy had said -0.135%; the gain is smaller
+  once the models have warmed up. At -0.065% of a 97.3 MB payload the
+  projection becomes about -63 KB of payload plus the certain -203,296
+  bytes of decompressor, dictionary and weights: about 100,158,000 bytes
+  against the record's 100,424,672.
 
 ## How the score is measured here
 

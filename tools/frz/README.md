@@ -67,11 +67,13 @@ seconds while it is taken.
 * The same processor features. The image holds the extended register state
   and the C library's choice of routines for this processor; `frz-thaw`
   refuses if the saved register state needs features the machine lacks.
-* A different kernel is meant to work: the image carries the process's own
-  copy of every library page, and the vdso (the kernel's page of time
-  functions, the one thing that belongs to the running kernel) is replaced
-  by plain system calls at freeze time. This path was exercised only on the
-  kernel the checkpoints were taken on.
+* A different kernel works: the image carries the process's own copy of
+  every library page, and the vdso (the kernel's page of time functions, the
+  one thing that belongs to the running kernel) is replaced by plain system
+  calls at freeze time. This happened for real 4.7 hours into the enwik9
+  run: the VM was restarted with another kernel build, the run was thawed
+  from the checkpoint two hours back and reproduced, line for line, the
+  progress the lost process had logged.
 * The thawed process has a new process id, and the kernel no longer knows
   its thread-exit bookkeeping (robust list, rseq registration). Nothing in
   the compressor depends on either.
