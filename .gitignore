@@ -8,3 +8,5 @@ pgo_data/
 /cmpack_stub.bin
 /progress.log
 pysrc/__pycache__/
+tools/frz/frz-dump
+tools/frz/frz-thaw

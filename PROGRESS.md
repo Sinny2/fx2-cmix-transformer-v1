@@ -138,6 +138,33 @@ before, so compressor and decompressor still have to be the very same
 binary; `-mrecip=none`, the reciprocal-estimate check, the AVX2-only check
 and `mmap_to_disk = true` are untouched.
 
+## Full enwik9 run (in progress)
+
+Started 2026-12-08 23:57 UTC in the cloud session, with the compressor of
+iteration 20 (`run/cmix`, sha256 `7a486e88...`), because no other machine
+was available. The session's VM can be restarted at any time, so the run is
+checkpointed with `tools/frz` (see its README): every two hours the model
+process is frozen to disk for a few seconds, and after a restart it
+continues from the newest checkpoint instead of from zero.
+
+Everything lives in `bench_work/full/` (not in git; lost if the VM's disk
+is lost):
+
+| Path | What |
+|---|---|
+| `c/` | the run directory: `enwik9`, the preprocessed stream, `progress.log` (`<percent> <compressed bytes so far>`), finally `enwik9.comp` |
+| `store/a`, `store/b` | the two newest checkpoints |
+| `current.pid` | process id of the model |
+| `ckptd.sh` | the checkpoint loop (`ckpt.log`) |
+| `recover.sh` | after a VM restart: thaws the newest checkpoint and restarts the loop; does nothing if the run is alive |
+
+The stages of `cmix -e` are run by hand so that the model is a process of
+its own (README of `tools/frz`); when it ends, `archive9` has to be
+assembled as described there.
+
+Progress is recorded in `full_run_progress.csv` (one line per percent, with
+the baseline's bytes at the same position where the baseline was run).
+
 ## How the score is measured here
 
 `./bench.sh run <input>` runs `./cmix -e <input> <out>` in an empty directory,
